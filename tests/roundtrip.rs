@@ -1,6 +1,8 @@
 //! Round-trip integration tests for the MResource codec.
 
-use mterrain_rs::{Compress, EncodeOptions, FileCompress, Format, decode, encode, encode_heightmap};
+use mterrain_rs::{
+    Compress, EncodeOptions, FileCompress, Format, decode, encode, encode_heightmap,
+};
 
 fn make_bytes(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 256) as u8).collect()
@@ -54,12 +56,7 @@ fn roundtrip_png() {
 
 #[test]
 fn roundtrip_file_compression() {
-    for fc in [
-        FileCompress::FastLz,
-        FileCompress::Deflate,
-        FileCompress::Zstd,
-        FileCompress::Gzip,
-    ] {
+    for fc in [FileCompress::Zstd] {
         let width = 16u32;
         let format = Format::Rgba8;
         let data = make_bytes((width * width) as usize * format.pixel_size());
@@ -154,10 +151,7 @@ fn roundtrip_two_plus_one() {
     let encoded = encode_heightmap(&data, &options).unwrap();
     let decoded = decode(&encoded, true).unwrap();
     let new_width = width + 1;
-    assert_eq!(
-        decoded.pixels.len(),
-        (new_width * new_width) as usize * 4
-    );
+    assert_eq!(decoded.pixels.len(), (new_width * new_width) as usize * 4);
     // Check that the right edge is duplicated.
     let decoded_f = decoded.as_f32_slice().unwrap();
     for y in 0..width {
@@ -184,12 +178,7 @@ fn roundtrip_heightmap_plus_one_input() {
 
 #[test]
 fn roundtrip_heightmap_file_compression() {
-    for fc in [
-        FileCompress::FastLz,
-        FileCompress::Deflate,
-        FileCompress::Zstd,
-        FileCompress::Gzip,
-    ] {
+    for fc in [FileCompress::Zstd] {
         let width = 16u32;
         let data = make_heightmap(width, 1.0);
         let options = EncodeOptions {

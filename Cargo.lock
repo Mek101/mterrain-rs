@@ -124,7 +124,6 @@ dependencies = [
 name = "mterrain-rs"
 version = "0.1.0"
 dependencies = [
- "flate2",
  "png",
  "qoi",
  "thiserror",

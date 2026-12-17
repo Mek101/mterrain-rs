@@ -12,6 +12,5 @@ path = "src/lib.rs"
 [dependencies]
 qoi = "0.4"
 png = "0.17"
-flate2 = "1"
 zstd = "0.13"
 thiserror = "2"

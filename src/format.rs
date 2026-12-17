@@ -21,10 +21,7 @@ pub const FLAG_FLATTEN_OLS: u16 = 2;
 pub const FLAG_COMPRESSION_QTQ: u16 = 4;
 pub const FLAG_COMPRESSION_QOI: u16 = 8;
 pub const FLAG_COMPRESSION_PNG: u16 = 16;
-pub const FLAG_COMPRESSION_FASTLZ: u16 = 32;
-pub const FLAG_COMPRESSION_DEFLATE: u16 = 64;
 pub const FLAG_COMPRESSION_ZSTD: u16 = 128;
-pub const FLAG_COMPRESSION_GZIP: u16 = 256;
 
 pub const FLATTEN_MIN_HEIGHT_DIFF: f32 = 10.0;
 pub const FLATTEN_SECTION_WIDTH: u32 = 8;
@@ -106,40 +103,22 @@ impl Compress {
 pub enum FileCompress {
     #[default]
     None,
-    FastLz,
-    Deflate,
     Zstd,
-    Gzip,
 }
 
 impl FileCompress {
     pub const fn flag(self) -> u16 {
         match self {
             Self::None => 0,
-            Self::FastLz => FLAG_COMPRESSION_FASTLZ,
-            Self::Deflate => FLAG_COMPRESSION_DEFLATE,
             Self::Zstd => FLAG_COMPRESSION_ZSTD,
-            Self::Gzip => FLAG_COMPRESSION_GZIP,
         }
     }
 
     pub fn from_flags(flags: u16) -> Result<Self> {
-        let mut found = Self::None;
-        for (flag, variant) in [
-            (FLAG_COMPRESSION_FASTLZ, Self::FastLz),
-            (FLAG_COMPRESSION_DEFLATE, Self::Deflate),
-            (FLAG_COMPRESSION_ZSTD, Self::Zstd),
-            (FLAG_COMPRESSION_GZIP, Self::Gzip),
-        ] {
-            if flags & flag != 0 {
-                if found != Self::None {
-                    return Err(Error::BadFlags(
-                        "multiple file-compression flags set".into(),
-                    ));
-                }
-                found = variant;
-            }
-        }
-        Ok(found)
+        Ok(if flags & FLAG_COMPRESSION_ZSTD != 0 {
+            Self::Zstd
+        } else {
+            Self::None
+        })
     }
 }

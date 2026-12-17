@@ -45,11 +45,7 @@ pub fn decode(payload: &[u8], expand_two_plus_one: bool) -> Result<DecodedImage>
     let header = Header::parse(payload)?;
     let body = &payload[header.header_size()..];
     let file_compress = FileCompress::from_flags(header.flags)?;
-    let data = compress::decompress(
-        body,
-        file_compress,
-        header.data_size_before_file_compress as usize,
-    )?;
+    let data = compress::decompress(body, file_compress)?;
 
     let pixel_size = header.format.pixel_size();
     let expected_size = (header.width * header.width) as usize * pixel_size;
