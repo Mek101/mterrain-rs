@@ -1,0 +1,17 @@
+[package]
+name = "mterrain-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Encoder/decoder for the Godot MTerrain MResource binary payload format"
+license = "MIT"
+
+[lib]
+name = "mterrain_rs"
+path = "src/lib.rs"
+
+[dependencies]
+qoi = "0.4"
+png = "0.17"
+flate2 = "1"
+zstd = "0.13"
+thiserror = "2"
