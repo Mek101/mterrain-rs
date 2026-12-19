@@ -83,6 +83,9 @@ pub struct DecodedMap {
 pub struct TileReader<R> {
     reader: blob_tape::Reader<R>,
     metadata: Metadata,
+    /// Whether `read_tile` / `read_tile_at` verify each tile payload's
+    /// blob-tape CRC32C. Metadata (blob 0) is always verified.
+    verify: bool,
 }
 
 /// Encode a logical heightmap into a sequence of blobs: blob 0 is the
@@ -572,7 +575,11 @@ fn tile_body_bounds(width: u32, flags: u16) -> Result<(usize, usize)> {
 
 impl<R: Read + Seek> TileReader<R> {
     /// Open a tape and read only its metadata blob. Tile payloads remain unread.
-    pub fn open(src: R) -> Result<Self> {
+    ///
+    /// Blob 0 (metadata) is always verified. When `verify` is false, tile
+    /// payload checksums are skipped; tile records carry no checksum of their
+    /// own, so corruption of tile payloads goes undetected in that mode.
+    pub fn open(src: R, verify: bool) -> Result<Self> {
         let mut reader = blob_tape::Reader::open(src).map_err(tape_err)?;
         let metadata_bytes = reader.read_blob(0).map_err(tape_err)?;
         let metadata = metadata::read_metadata(&metadata_bytes)?;
@@ -583,7 +590,12 @@ impl<R: Read + Seek> TileReader<R> {
                 reader.len()
             )));
         }
-        Ok(Self { reader, metadata })
+
+        Ok(Self {
+            reader,
+            metadata,
+            verify,
+        })
     }
 
     pub fn metadata(&self) -> &Metadata {
@@ -596,7 +608,7 @@ impl<R: Read + Seek> TileReader<R> {
             .metadata
             .blob_index(tile_x, tile_y)
             .ok_or_else(|| Error::BadMetadata("tile coordinates out of range".into()))?;
-        let record = self.reader.read_blob(index).map_err(tape_err)?;
+        let record = read_blob_with(&mut self.reader, index, self.verify)?;
         decode_tile(&record, &self.metadata, tile_x, tile_y)
     }
 }
@@ -608,7 +620,7 @@ impl<R: ReadAt> TileReader<R> {
             .metadata
             .blob_index(tile_x, tile_y)
             .ok_or_else(|| Error::BadMetadata("tile coordinates out of range".into()))?;
-        let record = self.reader.read_blob_at(index).map_err(tape_err)?;
+        let record = read_blob_at_with(&self.reader, index, self.verify)?;
         decode_tile(&record, &self.metadata, tile_x, tile_y)
     }
 }
@@ -637,6 +649,47 @@ pub fn read_tape<R: std::io::Read + std::io::Seek>(src: R) -> Result<Vec<Vec<u8>
 
 fn tape_err(e: blob_tape::Error) -> Error {
     Error::Tape(e.to_string())
+}
+
+/// Read blob `index` fully into memory, verifying its checksum only if `verify`.
+fn read_blob_with<R: Read + Seek>(
+    reader: &mut blob_tape::Reader<R>,
+    index: usize,
+    verify: bool,
+) -> Result<Vec<u8>> {
+    let mut blob = reader.open_blob_with(index, verify).map_err(tape_err)?;
+    let mut out = Vec::with_capacity(blob.len() as usize);
+    blob.read_to_end(&mut out).map_err(tape_io_err)?;
+    Ok(out)
+}
+
+/// Positional variant of `read_blob_with`, usable concurrently through `&self`.
+fn read_blob_at_with<R: ReadAt>(
+    reader: &blob_tape::Reader<R>,
+    index: usize,
+    verify: bool,
+) -> Result<Vec<u8>> {
+    let mut blob = reader.open_blob_at_with(index, verify).map_err(tape_err)?;
+    let mut out = Vec::with_capacity(blob.len() as usize);
+    blob.read_to_end(&mut out).map_err(tape_io_err)?;
+    Ok(out)
+}
+
+/// Map an `io::Error` from a blob stream back to a crate error, preserving a
+/// wrapped `blob_tape::Error` such as a payload checksum mismatch.
+fn tape_io_err(e: std::io::Error) -> Error {
+    if e.get_ref()
+        .is_some_and(|inner| inner.is::<blob_tape::Error>())
+    {
+        tape_err(
+            *e.into_inner()
+                .unwrap()
+                .downcast::<blob_tape::Error>()
+                .unwrap(),
+        )
+    } else {
+        tape_err(e.into())
+    }
 }
 
 #[cfg(test)]
@@ -1089,13 +1142,52 @@ mod tests {
         let blobs = encode_tiles(&data, w, h, &opts).unwrap();
         let mut file = write_tape(Cursor::new(Vec::new()), &blobs).unwrap();
         file.set_position(0);
-        let mut reader = TileReader::open(file).unwrap();
+        let mut reader = TileReader::open(file, true).unwrap();
         assert_eq!(reader.metadata().count_x, 3);
         let tile = reader.read_tile(2, 1).unwrap();
         assert_eq!((tile.tile_x, tile.tile_y), (2, 1));
         let tile_at = reader.read_tile_at(0, 0).unwrap();
         assert_eq!((tile_at.tile_x, tile_at.tile_y), (0, 0));
         assert!(reader.read_tile(3, 0).is_err());
+    }
+
+    #[test]
+    fn tile_reader_checksum_verification_toggle() {
+        use std::io::Cursor;
+
+        let (w, h) = (16u32, 16u32);
+        let data = make_grid(w, h);
+        let opts = TileOptions {
+            tile_size: 16,
+            compress_qtq: false,
+            file_compress: FileCompress::None,
+            ..Default::default()
+        };
+        let blobs = encode_tiles(&data, w, h, &opts).unwrap();
+
+        // Corrupt one byte of the tile body (past the 14-byte clear header). A
+        // raw body decodes fine, so only the blob-tape CRC32C distinguishes a
+        // corrupted payload.
+        let mut bytes = write_tape(Cursor::new(Vec::new()), &blobs)
+            .unwrap()
+            .into_inner();
+        let payload_offset = {
+            let probe = blob_tape::Reader::open(Cursor::new(bytes.clone())).unwrap();
+            probe.records()[1].offset as usize
+        };
+        bytes[payload_offset + TILE_HEADER_SIZE] ^= 0xFF;
+
+        // Default open() verifies: the corrupted payload must be rejected.
+        let mut verified = TileReader::open(Cursor::new(bytes.clone()), true).unwrap();
+        assert!(verified.read_tile(0, 0).is_err());
+
+        // Opt-in verify=false skips the check and decodes the raw body.
+        let mut unchecked = TileReader::open(Cursor::new(bytes.clone()), false).unwrap();
+        assert!(unchecked.read_tile(0, 0).is_ok());
+
+        // The positional variant honors the same flag.
+        let unchecked_at = TileReader::open(Cursor::new(bytes), false).unwrap();
+        assert!(unchecked_at.read_tile_at(0, 0).is_ok());
     }
 
     #[test]
