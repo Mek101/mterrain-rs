@@ -1,7 +1,8 @@
 //! Tiled-storage metadata blob (blob 0 of a blob-tape).
 
 use crate::format::{
-    METADATA_MAGIC, METADATA_SIZE, METADATA_VERSION, MIN_TILE_SIZE, TILE_LAYOUT_ROW_MAJOR,
+    MAX_TILE_SIZE, METADATA_MAGIC, METADATA_SIZE, METADATA_VERSION, MIN_TILE_SIZE,
+    TILE_LAYOUT_ROW_MAJOR,
 };
 use crate::header::{read_f32, read_u32, write_f32, write_u32};
 use crate::{Error, Result};
@@ -25,8 +26,12 @@ impl Metadata {
     }
 
     /// Blob index (0-based) of tile `(tx, ty)` in the row-major tape layout.
-    pub fn blob_index(self, tx: u32, ty: u32) -> usize {
-        1 + (ty as usize) * (self.count_x as usize) + (tx as usize)
+    pub fn blob_index(self, tx: u32, ty: u32) -> Option<usize> {
+        if tx >= self.count_x || ty >= self.count_y {
+            return None;
+        }
+        let index = 1u64 + (ty as u64) * (self.count_x as u64) + (tx as u64);
+        usize::try_from(index).ok()
     }
 }
 
@@ -57,6 +62,12 @@ pub fn read_metadata(data: &[u8]) -> Result<Metadata> {
             got: data.len(),
         });
     }
+    if data.len() != METADATA_SIZE {
+        return Err(Error::BadMetadata(format!(
+            "metadata must be exactly {METADATA_SIZE} bytes, got {}",
+            data.len()
+        )));
+    }
     if read_u32(data, 0) != METADATA_MAGIC {
         return Err(Error::BadMetadata("bad metadata magic".into()));
     }
@@ -67,13 +78,17 @@ pub fn read_metadata(data: &[u8]) -> Result<Metadata> {
         )));
     }
     if data[5] != 0 {
-        return Err(Error::BadMetadata("reserved metadata flags must be 0".into()));
+        return Err(Error::BadMetadata(
+            "reserved metadata flags must be 0".into(),
+        ));
     }
     if data[34] != TILE_LAYOUT_ROW_MAJOR {
         return Err(Error::BadMetadata("unsupported tile layout".into()));
     }
     if data[35..METADATA_SIZE].iter().any(|&b| b != 0) {
-        return Err(Error::BadMetadata("reserved metadata bytes must be 0".into()));
+        return Err(Error::BadMetadata(
+            "reserved metadata bytes must be 0".into(),
+        ));
     }
 
     let metadata = Metadata {
@@ -89,17 +104,25 @@ pub fn read_metadata(data: &[u8]) -> Result<Metadata> {
     Ok(metadata)
 }
 
-fn validate(metadata: &Metadata) -> Result<()> {
+pub(crate) fn validate(metadata: &Metadata) -> Result<()> {
     if metadata.count_x == 0 || metadata.count_y == 0 {
         return Err(Error::BadMetadata("tile counts must be >= 1".into()));
     }
+    let count = (metadata.count_x as u64)
+        .checked_mul(metadata.count_y as u64)
+        .ok_or_else(|| Error::BadMetadata("tile count overflow".into()))?;
+    if count >= u32::MAX as u64 {
+        return Err(Error::BadMetadata("too many tiles for a tape".into()));
+    }
+    usize::try_from(count).map_err(|_| Error::BadMetadata("tile count overflow".into()))?;
     if metadata.tile_width < MIN_TILE_SIZE
+        || metadata.tile_width > MAX_TILE_SIZE
         || !metadata.tile_width.is_power_of_two()
         || metadata.tile_height != metadata.tile_width
     {
-        return Err(Error::BadMetadata(
-            "tile size must be a square power of two >= 16".into(),
-        ));
+        return Err(Error::BadMetadata(format!(
+            "tile size must be a square power of two in {MIN_TILE_SIZE}..={MAX_TILE_SIZE}"
+        )));
     }
     if metadata.grid_width == 0 || metadata.grid_height == 0 {
         return Err(Error::BadMetadata("grid dimensions must be >= 1".into()));

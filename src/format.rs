@@ -137,7 +137,8 @@ pub const METADATA_SIZE: usize = 48;
 pub const TILE_HEADER_SIZE: usize = 14;
 /// Minimum tile width/height in pixels (8 is unsafe for FLATTEN).
 pub const MIN_TILE_SIZE: u32 = 16;
-/// Maximum tile width for QTQ bodies: `MIN_BLOCK_SIZE(4) * 2^15` (depth nibble).
-pub const MAX_QTQ_TILE_SIZE: u32 = 4 << 15;
+/// Maximum tile width/height in pixels for the v0 tiled format. This keeps raw
+/// tiles at 64 MiB and all current QTQ 32-bit size arithmetic in range.
+pub const MAX_TILE_SIZE: u32 = 4096;
 /// Row-major tile layout id.
 pub const TILE_LAYOUT_ROW_MAJOR: u8 = 0;

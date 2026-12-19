@@ -442,7 +442,9 @@ pub fn compress_qtq(data: &[f32], width: u32, accuracy: f32) -> Result<Vec<u8>> 
     if width < 2 || !width.is_power_of_two() {
         return Err(Error::BadWidth(width));
     }
-    let expected = (width * width) as usize;
+    let expected = (width as usize)
+        .checked_mul(width as usize)
+        .ok_or(Error::BadWidth(width))?;
     if data.len() != expected {
         return Err(Error::BadDataLength {
             expected,
@@ -834,24 +836,46 @@ impl DecNode {
 }
 
 /// Decompress a QTQ payload into `width*width` f32 values.
+///
+/// The entire input must be consumed by the QTQ tree; trailing bytes are
+/// rejected.
 pub fn decompress_qtq(input: &[u8], width: u32) -> Result<Vec<f32>> {
+    let (data, consumed) = decompress_qtq_exact(input, width)?;
+    if consumed != input.len() {
+        return Err(Error::BadQtq(format!(
+            "trailing bytes after QTQ tree: consumed {consumed} of {}",
+            input.len()
+        )));
+    }
+    Ok(data)
+}
+
+/// Decompress QTQ and return the number of consumed input bytes. Used by the
+/// tiled format to account for a preceding FLATTEN header.
+pub(crate) fn decompress_qtq_exact(input: &[u8], width: u32) -> Result<(Vec<f32>, usize)> {
+    if width < 2 || !width.is_power_of_two() {
+        return Err(Error::BadWidth(width));
+    }
     if input.len() < QTQ_HEADER_SIZE {
         return Err(Error::TooShort {
             needed: QTQ_HEADER_SIZE,
             got: input.len(),
         });
     }
+    let expected = (width as usize)
+        .checked_mul(width as usize)
+        .ok_or(Error::BadWidth(width))?;
     let root_min = read_f32(input, 0);
     let root_max = read_f32(input, 4);
     let h_encoding = input[8];
     let mut pos = QTQ_HEADER_SIZE;
-    let mut data = vec![0.0f32; (width * width) as usize];
+    let mut data = vec![0.0f32; expected];
     let region = PxRegion::new(width);
     let mut root = DecNode::new(region, 0, h_encoding);
     root.min_height = root_min;
     root.max_height = root_max;
     root.load(&mut data, width, input, &mut pos, root_min, root_max)?;
-    Ok(data)
+    Ok((data, pos))
 }
 
 #[cfg(test)]
@@ -896,6 +920,15 @@ mod tests {
         assert!(decompressed[0].is_nan());
         assert!(decompressed[10].is_nan());
         assert!((decompressed[1] - 1.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn qtq_rejects_trailing_bytes() {
+        let width = 8u32;
+        let data = vec![5.0f32; (width * width) as usize];
+        let mut compressed = compress_qtq(&data, width, 0.02).unwrap();
+        compressed.push(0xAA);
+        assert!(decompress_qtq(&compressed, width).is_err());
     }
 
     #[test]

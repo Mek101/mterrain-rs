@@ -182,6 +182,15 @@ pub fn unflatten_ols(data: &mut [f32], width: u32, headers: &[u8]) -> Result<()>
     if headers.is_empty() {
         return Err(Error::BadFlatten("empty FLATTEN header".into()));
     }
+    let expected_data = (width as usize)
+        .checked_mul(width as usize)
+        .ok_or_else(|| Error::BadFlatten("width squared overflow".into()))?;
+    if data.len() != expected_data {
+        return Err(Error::BadFlatten(format!(
+            "expected {expected_data} height samples, got {}",
+            data.len()
+        )));
+    }
     let devision_log2 = headers[0];
     if devision_log2 == 0 || devision_log2 > 15 {
         return Err(Error::BadFlatten(format!(
@@ -189,7 +198,16 @@ pub fn unflatten_ols(data: &mut [f32], width: u32, headers: &[u8]) -> Result<()>
         )));
     }
     let devision = 1u32 << devision_log2;
+    let expected_devision = devision_for_width(width)? as u32;
+    if devision != expected_devision {
+        return Err(Error::BadFlatten(format!(
+            "devision {devision} does not match width {width} (expected {expected_devision})"
+        )));
+    }
     let section_width = width / devision;
+    if section_width == 0 || section_width != FLATTEN_SECTION_WIDTH {
+        return Err(Error::BadFlatten("invalid FLATTEN section width".into()));
+    }
     let expected = 1 + (devision as usize) * (devision as usize) * FLATTEN_SECTION_HEADER_SIZE;
     if headers.len() < expected {
         return Err(Error::BadFlatten(format!(
