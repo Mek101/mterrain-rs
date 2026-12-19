@@ -122,3 +122,22 @@ impl FileCompress {
         })
     }
 }
+
+// ---------------------------------------------------------------------------
+// Tiled storage (blob-tape container)
+// ---------------------------------------------------------------------------
+
+/// Magic for the tiled metadata blob ("MTIL" interpreted little-endian).
+pub const METADATA_MAGIC: u32 = 0x4C49_544D;
+/// Metadata blob format version.
+pub const METADATA_VERSION: u8 = 0;
+/// Fixed size in bytes of the tiled metadata blob (blob 0).
+pub const METADATA_SIZE: usize = 48;
+/// Fixed size in bytes of a per-tile clear header.
+pub const TILE_HEADER_SIZE: usize = 14;
+/// Minimum tile width/height in pixels (8 is unsafe for FLATTEN).
+pub const MIN_TILE_SIZE: u32 = 16;
+/// Maximum tile width for QTQ bodies: `MIN_BLOCK_SIZE(4) * 2^15` (depth nibble).
+pub const MAX_QTQ_TILE_SIZE: u32 = 4 << 15;
+/// Row-major tile layout id.
+pub const TILE_LAYOUT_ROW_MAJOR: u8 = 0;

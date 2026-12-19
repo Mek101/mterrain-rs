@@ -14,3 +14,4 @@ qoi = "0.4"
 png = "0.17"
 zstd = "0.13"
 thiserror = "2"
+blob-tape = { git = "https://github.com/Mek101/blob-tape", rev = "c6a8465e" }

@@ -14,11 +14,17 @@ mod format;
 mod half;
 mod header;
 mod image;
+mod metadata;
 mod qtq;
+mod tiles;
 
 pub use decode::{DecodedImage, decode};
 pub use encode::{EncodeOptions, encode, encode_heightmap};
 pub use format::{Compress, FileCompress, Format};
+pub use metadata::{Metadata, read_metadata, write_metadata};
+pub use tiles::{
+    DecodedTile, TileOptions, decode_tile, decode_tiles, encode_tiles, read_tape, write_tape,
+};
 
 use thiserror::Error;
 
@@ -43,6 +49,10 @@ pub enum Error {
     BadQtq(String),
     #[error("invalid FLATTEN data: {0}")]
     BadFlatten(String),
+    #[error("invalid tile metadata: {0}")]
+    BadMetadata(String),
+    #[error("blob-tape error: {0}")]
+    Tape(String),
     #[error("compression error: {0}")]
     Compression(String),
     #[error("image codec error: {0}")]

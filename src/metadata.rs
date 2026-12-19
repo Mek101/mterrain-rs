@@ -1,0 +1,119 @@
+//! Tiled-storage metadata blob (blob 0 of a blob-tape).
+
+use crate::format::{
+    METADATA_MAGIC, METADATA_SIZE, METADATA_VERSION, MIN_TILE_SIZE, TILE_LAYOUT_ROW_MAJOR,
+};
+use crate::header::{read_f32, read_u32, write_f32, write_u32};
+use crate::{Error, Result};
+
+/// Shared metadata stored in blob 0 of a tiled blob-tape.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Metadata {
+    pub count_x: u32,
+    pub count_y: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub grid_width: u32,
+    pub grid_height: u32,
+    pub h_scale: f32,
+}
+
+impl Metadata {
+    /// Total number of tiles (and therefore of tile blobs after blob 0).
+    pub fn tile_count(self) -> usize {
+        (self.count_x as usize) * (self.count_y as usize)
+    }
+
+    /// Blob index (0-based) of tile `(tx, ty)` in the row-major tape layout.
+    pub fn blob_index(self, tx: u32, ty: u32) -> usize {
+        1 + (ty as usize) * (self.count_x as usize) + (tx as usize)
+    }
+}
+
+/// Serialize `metadata` into the fixed 48-byte blob-0 payload.
+pub fn write_metadata(metadata: &Metadata) -> Result<Vec<u8>> {
+    validate(metadata)?;
+    let mut out = vec![0u8; METADATA_SIZE];
+    write_u32(&mut out, 0, METADATA_MAGIC);
+    out[4] = METADATA_VERSION;
+    out[5] = 0; // flags reserved
+    write_u32(&mut out, 6, metadata.count_x);
+    write_u32(&mut out, 10, metadata.count_y);
+    write_u32(&mut out, 14, metadata.tile_width);
+    write_u32(&mut out, 18, metadata.tile_height);
+    write_u32(&mut out, 22, metadata.grid_width);
+    write_u32(&mut out, 26, metadata.grid_height);
+    write_f32(&mut out, 30, metadata.h_scale);
+    out[34] = TILE_LAYOUT_ROW_MAJOR;
+    // Bytes 35..48 are reserved and left zero.
+    Ok(out)
+}
+
+/// Parse and validate a blob-0 metadata payload.
+pub fn read_metadata(data: &[u8]) -> Result<Metadata> {
+    if data.len() < METADATA_SIZE {
+        return Err(Error::TooShort {
+            needed: METADATA_SIZE,
+            got: data.len(),
+        });
+    }
+    if read_u32(data, 0) != METADATA_MAGIC {
+        return Err(Error::BadMetadata("bad metadata magic".into()));
+    }
+    if data[4] != METADATA_VERSION {
+        return Err(Error::BadMetadata(format!(
+            "unsupported metadata version {}",
+            data[4]
+        )));
+    }
+    if data[5] != 0 {
+        return Err(Error::BadMetadata("reserved metadata flags must be 0".into()));
+    }
+    if data[34] != TILE_LAYOUT_ROW_MAJOR {
+        return Err(Error::BadMetadata("unsupported tile layout".into()));
+    }
+    if data[35..METADATA_SIZE].iter().any(|&b| b != 0) {
+        return Err(Error::BadMetadata("reserved metadata bytes must be 0".into()));
+    }
+
+    let metadata = Metadata {
+        count_x: read_u32(data, 6),
+        count_y: read_u32(data, 10),
+        tile_width: read_u32(data, 14),
+        tile_height: read_u32(data, 18),
+        grid_width: read_u32(data, 22),
+        grid_height: read_u32(data, 26),
+        h_scale: read_f32(data, 30),
+    };
+    validate(&metadata)?;
+    Ok(metadata)
+}
+
+fn validate(metadata: &Metadata) -> Result<()> {
+    if metadata.count_x == 0 || metadata.count_y == 0 {
+        return Err(Error::BadMetadata("tile counts must be >= 1".into()));
+    }
+    if metadata.tile_width < MIN_TILE_SIZE
+        || !metadata.tile_width.is_power_of_two()
+        || metadata.tile_height != metadata.tile_width
+    {
+        return Err(Error::BadMetadata(
+            "tile size must be a square power of two >= 16".into(),
+        ));
+    }
+    if metadata.grid_width == 0 || metadata.grid_height == 0 {
+        return Err(Error::BadMetadata("grid dimensions must be >= 1".into()));
+    }
+    if !(metadata.h_scale.is_finite() && metadata.h_scale > 0.0) {
+        return Err(Error::BadMetadata("h_scale must be finite and > 0".into()));
+    }
+    let expected_x = metadata.grid_width.div_ceil(metadata.tile_width);
+    let expected_y = metadata.grid_height.div_ceil(metadata.tile_height);
+    if metadata.count_x != expected_x || metadata.count_y != expected_y {
+        return Err(Error::BadMetadata(format!(
+            "tile counts ({}, {}) do not match ceil(grid/tile) = ({}, {})",
+            metadata.count_x, metadata.count_y, expected_x, expected_y
+        )));
+    }
+    Ok(())
+}
