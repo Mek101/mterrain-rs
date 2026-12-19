@@ -6,7 +6,9 @@ use crate::{Error, Result};
 /// Encode raw pixels as QOI. Only `Rgb8` and `Rgba8` are supported.
 pub fn encode_qoi(data: &[u8], width: u32, format: Format) -> Result<Vec<u8>> {
     if format.qoi_channels().is_none() {
-        return Err(Error::Unsupported(format!("QOI does not support {format:?}")));
+        return Err(Error::Unsupported(format!(
+            "QOI does not support {format:?}"
+        )));
     }
     qoi::Encoder::new(data, width, width)
         .map_err(|e| Error::Image(e.to_string()))?
@@ -30,7 +32,9 @@ pub fn decode_qoi(data: &[u8], expected_size: usize) -> Result<Vec<u8>> {
 /// Encode raw pixels as PNG. Supports `Rgb8`, `Rgba8`, and `L8`.
 pub fn encode_png(data: &[u8], width: u32, format: Format) -> Result<Vec<u8>> {
     if !format.supports_png() {
-        return Err(Error::Unsupported(format!("PNG does not support {format:?}")));
+        return Err(Error::Unsupported(format!(
+            "PNG does not support {format:?}"
+        )));
     }
     let (color_type, bit_depth) = match format {
         Format::L8 => (png::ColorType::Grayscale, png::BitDepth::Eight),

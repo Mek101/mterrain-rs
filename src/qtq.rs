@@ -278,8 +278,7 @@ impl<'a> EncNode<'a> {
     }
 
     fn encode_min_max(&self, out: &mut Vec<u8>, root_min: f32, root_max: f32) {
-        if self.data_encoding == DATA_ENCODE_FLOAT || self.data_encoding == DATA_ENCODE_ONLY_HOLE
-        {
+        if self.data_encoding == DATA_ENCODE_FLOAT || self.data_encoding == DATA_ENCODE_ONLY_HOLE {
             return;
         }
         let main_min = root_min as f64;
@@ -589,8 +588,7 @@ impl DecNode {
         root_min: f32,
         root_max: f32,
     ) -> Result<()> {
-        if self.data_encoding == DATA_ENCODE_FLOAT || self.data_encoding == DATA_ENCODE_ONLY_HOLE
-        {
+        if self.data_encoding == DATA_ENCODE_FLOAT || self.data_encoding == DATA_ENCODE_ONLY_HOLE {
             return Ok(());
         }
         let main_min = root_min as f64;
@@ -608,9 +606,9 @@ impl DecNode {
         }
         match self.h_encoding {
             H_ENCODE_U4 => {
-                let b = *input.get(*pos).ok_or_else(|| {
-                    Error::BadQtq("unexpected end in U4 min/max".into())
-                })?;
+                let b = *input
+                    .get(*pos)
+                    .ok_or_else(|| Error::BadQtq("unexpected end in U4 min/max".into()))?;
                 *pos += 1;
                 let min4 = (b & 0xF) as f64;
                 let max4 = ((b & 0xF0) >> 4) as f64;
@@ -620,17 +618,19 @@ impl DecNode {
             }
             H_ENCODE_U8 => {
                 let step = dh_main / U8_MAX as f64;
-                let min8 = *input.get(*pos).ok_or_else(|| {
-                    Error::BadQtq("unexpected end in U8 min".into())
-                })? as f64;
+                let min8 = *input
+                    .get(*pos)
+                    .ok_or_else(|| Error::BadQtq("unexpected end in U8 min".into()))?
+                    as f64;
                 *pos += 1;
                 self.min_height = (main_min + min8 * step) as f32;
                 if self.data_encoding == DATA_ENCODE_FLAT {
                     self.max_height = self.min_height;
                 } else {
-                    let max8 = *input.get(*pos).ok_or_else(|| {
-                        Error::BadQtq("unexpected end in U8 max".into())
-                    })? as f64;
+                    let max8 = *input
+                        .get(*pos)
+                        .ok_or_else(|| Error::BadQtq("unexpected end in U8 max".into()))?
+                        as f64;
                     *pos += 1;
                     self.max_height = (main_min + max8 * step) as f32;
                 }
@@ -695,13 +695,7 @@ impl DecNode {
         }
     }
 
-    fn decode_u2(
-        &self,
-        data: &mut [f32],
-        w: u32,
-        input: &[u8],
-        pos: &mut usize,
-    ) -> Result<()> {
+    fn decode_u2(&self, data: &mut [f32], w: u32, input: &[u8], pos: &mut usize) -> Result<()> {
         let dh = self.max_height - self.min_height;
         let step = if self.has_hole {
             dh / HU2_MAX as f32
@@ -714,9 +708,9 @@ impl DecNode {
         for y in r.top..=r.bottom {
             for x in r.left..=r.right {
                 if vi == 0 {
-                    let b = *input.get(*pos).ok_or_else(|| {
-                        Error::BadQtq("unexpected end in U2 data".into())
-                    })?;
+                    let b = *input
+                        .get(*pos)
+                        .ok_or_else(|| Error::BadQtq("unexpected end in U2 data".into()))?;
                     *pos += 1;
                     vals[0] = b & 0x3;
                     vals[1] = (b & 0xC) >> 2;
@@ -738,13 +732,7 @@ impl DecNode {
         Ok(())
     }
 
-    fn decode_u4(
-        &self,
-        data: &mut [f32],
-        w: u32,
-        input: &[u8],
-        pos: &mut usize,
-    ) -> Result<()> {
+    fn decode_u4(&self, data: &mut [f32], w: u32, input: &[u8], pos: &mut usize) -> Result<()> {
         let dh = self.max_height - self.min_height;
         let step = if self.has_hole {
             dh / HU4_MAX as f32
@@ -757,9 +745,9 @@ impl DecNode {
         for y in r.top..=r.bottom {
             for x in r.left..=r.right {
                 if vi == 0 {
-                    let b = *input.get(*pos).ok_or_else(|| {
-                        Error::BadQtq("unexpected end in U4 data".into())
-                    })?;
+                    let b = *input
+                        .get(*pos)
+                        .ok_or_else(|| Error::BadQtq("unexpected end in U4 data".into()))?;
                     *pos += 1;
                     vals[0] = b & 0xF;
                     vals[1] = (b & 0xF0) >> 4;
@@ -779,13 +767,7 @@ impl DecNode {
         Ok(())
     }
 
-    fn decode_u8(
-        &self,
-        data: &mut [f32],
-        w: u32,
-        input: &[u8],
-        pos: &mut usize,
-    ) -> Result<()> {
+    fn decode_u8(&self, data: &mut [f32], w: u32, input: &[u8], pos: &mut usize) -> Result<()> {
         let dh = self.max_height - self.min_height;
         let step = if self.has_hole {
             dh / HU8_MAX as f32
@@ -795,9 +777,9 @@ impl DecNode {
         let r = self.region;
         for y in r.top..=r.bottom {
             for x in r.left..=r.right {
-                let v = *input.get(*pos).ok_or_else(|| {
-                    Error::BadQtq("unexpected end in U8 data".into())
-                })?;
+                let v = *input
+                    .get(*pos)
+                    .ok_or_else(|| Error::BadQtq("unexpected end in U8 data".into()))?;
                 *pos += 1;
                 let idx = (x + y * w) as usize;
                 if self.has_hole && v == U8_MAX as u8 {
@@ -810,13 +792,7 @@ impl DecNode {
         Ok(())
     }
 
-    fn decode_u16(
-        &self,
-        data: &mut [f32],
-        w: u32,
-        input: &[u8],
-        pos: &mut usize,
-    ) -> Result<()> {
+    fn decode_u16(&self, data: &mut [f32], w: u32, input: &[u8], pos: &mut usize) -> Result<()> {
         let dh = self.max_height - self.min_height;
         let step = if self.has_hole {
             dh / HU16_MAX as f32
@@ -842,13 +818,7 @@ impl DecNode {
         Ok(())
     }
 
-    fn decode_float(
-        &self,
-        data: &mut [f32],
-        w: u32,
-        input: &[u8],
-        pos: &mut usize,
-    ) -> Result<()> {
+    fn decode_float(&self, data: &mut [f32], w: u32, input: &[u8], pos: &mut usize) -> Result<()> {
         let r = self.region;
         for y in r.top..=r.bottom {
             for x in r.left..=r.right {

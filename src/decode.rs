@@ -137,11 +137,7 @@ fn decode_heightmap(header: &Header, data: &[u8]) -> Result<Vec<u8>> {
 
 /// Duplicate the trailing edge column/row, matching Godot's
 /// `add_empty_pixels_to_right_bottom`.
-fn add_empty_pixels_to_right_bottom(
-    data: &[u8],
-    pixel_size: usize,
-    width: u32,
-) -> Result<Vec<u8>> {
+fn add_empty_pixels_to_right_bottom(data: &[u8], pixel_size: usize, width: u32) -> Result<Vec<u8>> {
     let expected = (width * width) as usize * pixel_size;
     if data.len() != expected {
         return Err(Error::BadDataLength {
