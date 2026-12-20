@@ -463,7 +463,7 @@ impl<R: Read + Seek> TileReader<R> {
     /// own, so corruption of tile payloads goes undetected in that mode.
     pub fn open(src: R, verify: bool) -> Result<Self> {
         let mut reader = blob_tape::Reader::open(src).map_err(tape_err)?;
-        let metadata_bytes = reader.read_blob(0).map_err(tape_err)?;
+        let metadata_bytes = reader.read_blob(0, true).map_err(tape_err)?;
         let metadata = metadata::read_metadata(&metadata_bytes)?;
         let expected = 1 + metadata.tile_count();
         if reader.len() != expected {
@@ -492,7 +492,7 @@ impl<R: Read + Seek> TileReader<R> {
             .ok_or_else(|| Error::BadMetadata("tile coordinates out of range".into()))?;
         let blob = self
             .reader
-            .open_blob_with(index, self.verify)
+            .open_blob(index, self.verify)
             .map_err(tape_err)?;
         let record = read_blob_stream(blob)?;
         decode_tile(&record, &self.metadata, tile_x, tile_y)
@@ -508,7 +508,7 @@ impl<R: ReadAt> TileReader<R> {
             .ok_or_else(|| Error::BadMetadata("tile coordinates out of range".into()))?;
         let blob = self
             .reader
-            .open_blob_at_with(index, self.verify)
+            .open_blob_at(index, self.verify)
             .map_err(tape_err)?;
         let record = read_blob_stream(blob)?;
         decode_tile(&record, &self.metadata, tile_x, tile_y)
@@ -625,7 +625,7 @@ mod tests {
         let mut reader = blob_tape::Reader::open(Cursor::new(tape.to_vec())).unwrap();
         let mut blobs = Vec::with_capacity(reader.len());
         for i in 0..reader.len() {
-            blobs.push(reader.read_blob(i).unwrap());
+            blobs.push(reader.read_blob(i, true).unwrap());
         }
         blobs
     }

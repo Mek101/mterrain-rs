@@ -48,7 +48,7 @@ checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
 [[package]]
 name = "blob-tape"
 version = "0.1.0"
-source = "git+https://github.com/Mek101/blob-tape?rev=c6a8465e#c6a8465e43942850c9db2c7ebfa414c2f744e20c"
+source = "git+https://github.com/Mek101/blob-tape?rev=30915f6#30915f62f43ad7eae1353305ca29c7000bae7571"
 dependencies = [
  "argh",
  "crc32c",
