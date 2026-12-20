@@ -14,7 +14,7 @@ use crate::compress;
 use crate::flatten;
 use crate::format::{
     FLAG_COMPRESSION_QTQ, FLAG_COMPRESSION_ZSTD, FLAG_FLATTEN_OLS, FLATTEN_MIN_HEIGHT_DIFF,
-    FLATTEN_SECTION_HEADER_SIZE, FLATTEN_SECTION_WIDTH, FileCompress, MAX_TILE_SIZE,
+    FLATTEN_SECTION_HEADER_SIZE, FLATTEN_SECTION_WIDTH, FileCompress, MAX_TILE_SIZE, METADATA_SIZE,
     MIN_BLOCK_SIZE, MIN_TILE_SIZE, QTQ_HEADER_SIZE, TILE_HEADER_SIZE,
 };
 use crate::metadata::{self, Metadata};
@@ -455,6 +455,15 @@ fn tile_body_bounds(width: u32, flags: u16) -> Result<(usize, usize)> {
     Ok((min_qtq, max_body))
 }
 
+/// Absolute upper bound for one tile record on disk: the clear header, the
+/// decoder's maximum body for the largest tile, and Zstd's compression bound.
+fn max_tile_record_size() -> usize {
+    let flags = FLAG_COMPRESSION_QTQ | FLAG_FLATTEN_OLS;
+    let (_, max_body) =
+        tile_body_bounds(MAX_TILE_SIZE, flags).expect("maximum tile bounds are valid");
+    TILE_HEADER_SIZE + zstd::zstd_safe::compress_bound(max_body)
+}
+
 impl<R: Read + Seek> TileReader<R> {
     /// Open a tape and read only its metadata blob. Tile payloads remain unread.
     ///
@@ -463,6 +472,16 @@ impl<R: Read + Seek> TileReader<R> {
     /// own, so corruption of tile payloads goes undetected in that mode.
     pub fn open(src: R, verify: bool) -> Result<Self> {
         let mut reader = blob_tape::Reader::open(src).map_err(tape_err)?;
+        let metadata_len = reader
+            .records()
+            .first()
+            .map(|r| r.length as usize)
+            .ok_or_else(|| Error::BadMetadata("empty tape".into()))?;
+        if metadata_len != METADATA_SIZE {
+            return Err(Error::BadMetadata(format!(
+                "metadata blob length {metadata_len}, expected {METADATA_SIZE}"
+            )));
+        }
         let metadata_bytes = reader.read_blob(0, true).map_err(tape_err)?;
         let metadata = metadata::read_metadata(&metadata_bytes)?;
         let expected = 1 + metadata.tile_count();
@@ -494,7 +513,7 @@ impl<R: Read + Seek> TileReader<R> {
             .reader
             .open_blob(index, self.verify)
             .map_err(tape_err)?;
-        let record = read_blob_stream(blob)?;
+        let record = read_blob_stream(blob, max_tile_record_size())?;
         decode_tile(&record, &self.metadata, tile_x, tile_y)
     }
 }
@@ -510,7 +529,7 @@ impl<R: ReadAt> TileReader<R> {
             .reader
             .open_blob_at(index, self.verify)
             .map_err(tape_err)?;
-        let record = read_blob_stream(blob)?;
+        let record = read_blob_stream(blob, max_tile_record_size())?;
         decode_tile(&record, &self.metadata, tile_x, tile_y)
     }
 }
@@ -519,14 +538,15 @@ fn tape_err(e: blob_tape::Error) -> Error {
     Error::Tape(e.to_string())
 }
 
-/// Drain a blob stream fully into memory, mapping wrapped blob-tape errors
-/// back to the crate error.
-// `ponytail:` no `with_capacity` here; `read_to_end` grows geometrically and
-// the extra reallocations only matter for raw (uncompressed) tiles near the
-// 64 MiB cap. Re-add a capacity hint if that path shows up in profiles.
-fn read_blob_stream(mut blob: impl Read) -> Result<Vec<u8>> {
+/// Drain a blob stream up to `max` bytes, mapping wrapped blob-tape errors
+/// back to the crate error. Rejects streams that exceed the limit.
+fn read_blob_stream(blob: impl Read, max: usize) -> Result<Vec<u8>> {
+    let mut limited = blob.take((max as u64).saturating_add(1));
     let mut out = Vec::new();
-    blob.read_to_end(&mut out).map_err(tape_io_err)?;
+    limited.read_to_end(&mut out).map_err(tape_io_err)?;
+    if out.len() > max {
+        return Err(Error::BadMetadata(format!("blob exceeds {max} bytes")));
+    }
     Ok(out)
 }
 
@@ -589,6 +609,7 @@ mod tests {
     fn encode_grid(data: &[u8], width: u32, height: u32, opts: &TileOptions) -> Vec<u8> {
         use std::io::Cursor;
 
+        let src_width = width;
         let width = normalize_edge_dimension(width);
         let height = normalize_edge_dimension(height);
         let tile = opts.tile_size;
@@ -608,7 +629,7 @@ mod tests {
                 let y_end = ((ty + 1) * tile).min(height);
                 for y in y0..y_end {
                     for x in x0..x_end {
-                        let src = ((y * width + x) as usize) * 4;
+                        let src = ((y * src_width + x) as usize) * 4;
                         let dst = (((y - y0) * tile + (x - x0)) as usize) * 4;
                         tile_data[dst..dst + 4].copy_from_slice(&data[src..src + 4]);
                     }
@@ -628,6 +649,59 @@ mod tests {
             blobs.push(reader.read_blob(i, true).unwrap());
         }
         blobs
+    }
+
+    #[test]
+    fn tile_reader_rejects_non_48_byte_metadata() {
+        use std::io::Cursor;
+
+        let mut writer = blob_tape::Writer::new(Cursor::new(Vec::new()), 1).unwrap();
+        writer.add_blob(&[0u8; 49]).unwrap();
+        let tape = writer.finish().unwrap().into_inner();
+        assert!(TileReader::open(Cursor::new(tape), true).is_err());
+    }
+
+    #[test]
+    fn read_blob_stream_enforces_limit() {
+        struct Endless;
+        impl std::io::Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(0xAA);
+                Ok(buf.len())
+            }
+        }
+        let err = read_blob_stream(Endless, 16).unwrap_err();
+        assert!(matches!(err, Error::BadMetadata(_)));
+    }
+
+    #[test]
+    fn max_tile_record_size_covers_decoder_max() {
+        let flags = FLAG_COMPRESSION_QTQ | FLAG_FLATTEN_OLS;
+        let (_, max_body) = tile_body_bounds(MAX_TILE_SIZE, flags).unwrap();
+        assert!(max_tile_record_size() >= TILE_HEADER_SIZE + max_body);
+        assert!(
+            max_tile_record_size() >= TILE_HEADER_SIZE + zstd::zstd_safe::compress_bound(max_body)
+        );
+        // Regression: the previous fixed cap was 10 bytes short of the decoder max.
+        assert!(max_tile_record_size() >= 69_206_040);
+    }
+
+    #[test]
+    fn read_blob_stream_accepts_exact_limit() {
+        struct Counted(usize);
+        impl std::io::Read for Counted {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.0);
+                buf[..n].fill(0);
+                self.0 -= n;
+                Ok(n)
+            }
+        }
+        assert_eq!(read_blob_stream(Counted(16), 16).unwrap().len(), 16);
+        assert!(read_blob_stream(Counted(17), 16).is_err());
     }
 
     #[test]
