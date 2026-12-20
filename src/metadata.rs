@@ -21,7 +21,10 @@ pub struct Metadata {
     pub grid_width: u32,
     /// Total map height in pixels, without tile borders.
     pub grid_height: u32,
-    pub h_scale: f32,
+    /// World units per pixel vertically.
+    pub vertical_scale: f32,
+    /// World units per pixel horizontally.
+    pub horizontal_scale: f32,
 }
 
 impl Metadata {
@@ -57,10 +60,11 @@ pub fn write_metadata(metadata: &Metadata) -> Result<Vec<u8>> {
     write_u32(&mut out, 14, metadata.stored_side);
     write_u32(&mut out, 18, metadata.grid_width);
     write_u32(&mut out, 22, metadata.grid_height);
-    write_f32(&mut out, 26, metadata.h_scale);
+    write_f32(&mut out, 26, metadata.vertical_scale);
     out[30] = TILE_LAYOUT_ROW_MAJOR;
     out[31] = metadata.border;
-    // Bytes 32..48 are reserved and left zero.
+    write_f32(&mut out, 32, metadata.horizontal_scale);
+    // Bytes 36..48 are reserved and left zero.
     Ok(out)
 }
 
@@ -95,7 +99,7 @@ pub fn read_metadata(data: &[u8]) -> Result<Metadata> {
     if data[30] != TILE_LAYOUT_ROW_MAJOR {
         return Err(Error::BadMetadata("unsupported tile layout".into()));
     }
-    if data[32..METADATA_SIZE].iter().any(|&b| b != 0) {
+    if data[36..METADATA_SIZE].iter().any(|&b| b != 0) {
         return Err(Error::BadMetadata(
             "reserved metadata bytes must be 0".into(),
         ));
@@ -108,7 +112,8 @@ pub fn read_metadata(data: &[u8]) -> Result<Metadata> {
         border: data[31],
         grid_width: read_u32(data, 18),
         grid_height: read_u32(data, 22),
-        h_scale: read_f32(data, 26),
+        vertical_scale: read_f32(data, 26),
+        horizontal_scale: read_f32(data, 32),
     };
     validate(&metadata)?;
     Ok(metadata)
@@ -142,8 +147,15 @@ pub(crate) fn validate(metadata: &Metadata) -> Result<()> {
     if metadata.grid_width == 0 || metadata.grid_height == 0 {
         return Err(Error::BadMetadata("grid dimensions must be >= 1".into()));
     }
-    if !(metadata.h_scale.is_finite() && metadata.h_scale > 0.0) {
-        return Err(Error::BadMetadata("h_scale must be finite and > 0".into()));
+    if !(metadata.vertical_scale.is_finite() && metadata.vertical_scale > 0.0) {
+        return Err(Error::BadMetadata(
+            "vertical_scale must be finite and > 0".into(),
+        ));
+    }
+    if !(metadata.horizontal_scale.is_finite() && metadata.horizontal_scale > 0.0) {
+        return Err(Error::BadMetadata(
+            "horizontal_scale must be finite and > 0".into(),
+        ));
     }
     let expected_x = metadata.grid_width.div_ceil(metadata.logical_side());
     let expected_y = metadata.grid_height.div_ceil(metadata.logical_side());

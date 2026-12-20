@@ -37,8 +37,10 @@ pub struct TileOptions {
     pub compress_qtq: bool,
     /// Per-tile file compression (Zstd recommended for independent tiles).
     pub file_compress: FileCompress,
-    /// World units per pixel, stored in the metadata.
-    pub h_scale: f32,
+    /// World units per pixel vertically, stored in the metadata.
+    pub vertical_scale: f32,
+    /// World units per pixel horizontally, stored in the metadata.
+    pub horizontal_scale: f32,
 }
 
 impl Default for TileOptions {
@@ -49,7 +51,8 @@ impl Default for TileOptions {
             accuracy: 0.02,
             compress_qtq: true,
             file_compress: FileCompress::Zstd,
-            h_scale: 1.0,
+            vertical_scale: 1.0,
+            horizontal_scale: 1.0,
         }
     }
 }
@@ -135,7 +138,8 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
             border: options.border,
             grid_width: width,
             grid_height: height,
-            h_scale: options.h_scale,
+            vertical_scale: options.vertical_scale,
+            horizontal_scale: options.horizontal_scale,
         };
         metadata::validate(&metadata)?;
         let tile_count = metadata.tile_count();
@@ -323,8 +327,15 @@ fn validate_options(options: &TileOptions) -> Result<()> {
             "accuracy must be finite and >= 0".into(),
         ));
     }
-    if !(options.h_scale.is_finite() && options.h_scale > 0.0) {
-        return Err(Error::BadMetadata("h_scale must be finite and > 0".into()));
+    if !(options.vertical_scale.is_finite() && options.vertical_scale > 0.0) {
+        return Err(Error::BadMetadata(
+            "vertical_scale must be finite and > 0".into(),
+        ));
+    }
+    if !(options.horizontal_scale.is_finite() && options.horizontal_scale > 0.0) {
+        return Err(Error::BadMetadata(
+            "horizontal_scale must be finite and > 0".into(),
+        ));
     }
     Ok(())
 }
@@ -786,7 +797,8 @@ mod tests {
             border: 0,
             grid_width: 250,
             grid_height: 120,
-            h_scale: 2.5,
+            vertical_scale: 2.5,
+            horizontal_scale: 2.5,
         };
         let bytes = write_metadata(&m).unwrap();
         assert_eq!(bytes.len(), 48);
@@ -806,7 +818,8 @@ mod tests {
             border: 0,
             grid_width: 250,
             grid_height: 120,
-            h_scale: 1.0,
+            vertical_scale: 1.0,
+            horizontal_scale: 1.0,
         };
         assert!(write_metadata(&m).is_err());
     }
@@ -856,7 +869,8 @@ mod tests {
             compress_qtq: true,
             file_compress: FileCompress::None,
             accuracy: 0.05,
-            h_scale: 1.0,
+            vertical_scale: 1.0,
+            horizontal_scale: 1.0,
         };
         let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
@@ -946,7 +960,8 @@ mod tests {
             border: 0,
             grid_width: 16,
             grid_height: 16,
-            h_scale: 1.0,
+            vertical_scale: 1.0,
+            horizontal_scale: 1.0,
         };
         let record = {
             let mut r = Vec::new();
@@ -968,7 +983,8 @@ mod tests {
             border: 0,
             grid_width: 16,
             grid_height: 16,
-            h_scale: 1.0,
+            vertical_scale: 1.0,
+            horizontal_scale: 1.0,
         };
         let record = {
             let mut r = Vec::new();
@@ -1013,7 +1029,8 @@ mod tests {
             border: 0,
             grid_width: 16,
             grid_height: 16,
-            h_scale: 1.0,
+            vertical_scale: 1.0,
+            horizontal_scale: 1.0,
         };
         let mut bytes = write_metadata(&m).unwrap();
         bytes.push(0);
@@ -1053,7 +1070,8 @@ mod tests {
             compress_qtq: true,
             file_compress: FileCompress::None,
             accuracy: 0.5,
-            h_scale: 1.0,
+            vertical_scale: 1.0,
+            horizontal_scale: 1.0,
         };
         let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
         let flags = u16::from_le_bytes([blobs[1][0], blobs[1][1]]);
@@ -1080,7 +1098,8 @@ mod tests {
             compress_qtq: true,
             file_compress: FileCompress::Zstd,
             accuracy: 0.05,
-            h_scale: 1.0,
+            vertical_scale: 1.0,
+            horizontal_scale: 1.0,
         };
         let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
@@ -1107,7 +1126,8 @@ mod tests {
             compress_qtq: true,
             file_compress: FileCompress::None,
             accuracy: 0.5,
-            h_scale: 1.0,
+            vertical_scale: 1.0,
+            horizontal_scale: 1.0,
         };
         let blobs = tape_blobs(&encode_grid(&data, 16, 16, &opts));
         let mut record = blobs[1].clone();
@@ -1182,7 +1202,8 @@ mod tests {
             border: 0,
             grid_width: 16,
             grid_height: 16,
-            h_scale: 1.0,
+            vertical_scale: 1.0,
+            horizontal_scale: 1.0,
         };
         assert_eq!(m.tile_count(), 1);
         assert_eq!(m.blob_index(0, 0), Some(1));
@@ -1303,7 +1324,8 @@ mod tests {
             border: 0,
             grid_width: 16,
             grid_height: 16,
-            h_scale: 1.0,
+            vertical_scale: 1.0,
+            horizontal_scale: 1.0,
         };
         assert!(write_metadata(&m).is_err());
         assert!(
@@ -1377,7 +1399,8 @@ mod tests {
             compress_qtq: true,
             file_compress: FileCompress::Zstd,
             accuracy: 0.05,
-            h_scale: 1.0,
+            vertical_scale: 1.0,
+            horizontal_scale: 1.0,
         };
         let blobs = tape_blobs(&encode_bordered_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
@@ -1422,7 +1445,8 @@ mod tests {
             border: 16,
             grid_width: 16,
             grid_height: 16,
-            h_scale: 1.0,
+            vertical_scale: 1.0,
+            horizontal_scale: 1.0,
         };
         assert!(write_metadata(&m).is_err());
     }
