@@ -23,6 +23,13 @@ pub const FLAG_COMPRESSION_QOI: u16 = 8;
 pub const FLAG_COMPRESSION_PNG: u16 = 16;
 pub const FLAG_COMPRESSION_ZSTD: u16 = 128;
 
+/// Flag bits valid on a generic (non-heightmap) image.
+pub const KNOWN_IMAGE_FLAGS: u16 =
+    FLAG_COMPRESSION_QOI | FLAG_COMPRESSION_PNG | FLAG_COMPRESSION_ZSTD;
+/// Flag bits valid on a heightmap.
+pub const KNOWN_HEIGHTMAP_FLAGS: u16 =
+    FLAG_IS_HEIGHT_MAP | FLAG_FLATTEN_OLS | FLAG_COMPRESSION_QTQ | FLAG_COMPRESSION_ZSTD;
+
 pub const FLATTEN_MIN_HEIGHT_DIFF: f32 = 10.0;
 pub const FLATTEN_SECTION_WIDTH: u32 = 8;
 #[allow(dead_code)]

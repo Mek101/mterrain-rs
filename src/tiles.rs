@@ -361,6 +361,11 @@ fn encode_tile_floats(floats: &[f32], options: &TileOptions) -> Result<Vec<u8>> 
         if v.is_nan() {
             continue;
         }
+        if v.is_infinite() {
+            return Err(Error::NonFiniteHeight(
+                "tile contains an infinite height sample".into(),
+            ));
+        }
         min = min.min(v);
         max = max.max(v);
     }
@@ -1461,5 +1466,21 @@ mod tests {
             height_offset: 0.0,
         };
         assert!(write_metadata(&m).is_err());
+    }
+
+    #[test]
+    fn tile_rejects_infinite_heights() {
+        use std::io::Cursor;
+
+        let opts = TileOptions {
+            stored_side: 16,
+            compress_qtq: false,
+            file_compress: FileCompress::None,
+            ..Default::default()
+        };
+        let mut tile_data = vec![0u8; 16 * 16 * 4];
+        tile_data[0..4].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 16, 16, opts).unwrap();
+        assert!(writer.add_tile(&tile_data).is_err());
     }
 }

@@ -60,6 +60,11 @@ pub fn encode(
     if !width.is_power_of_two() {
         return Err(Error::BadWidth(width));
     }
+    if width > u16::MAX as u32 {
+        return Err(Error::Unsupported(format!(
+            "width {width} exceeds the 16-bit format limit"
+        )));
+    }
 
     // Godot coerces R8 to L8 when PNG compression is requested.
     let format = if format == Format::R8 && compress == Compress::Png {
@@ -81,7 +86,8 @@ pub fn encode(
         }
     };
 
-    let data_size_before_file_compress = data_part.len() as u32;
+    let data_size_before_file_compress = u32::try_from(data_part.len())
+        .map_err(|_| Error::Unsupported("image body exceeds the 32-bit format limit".into()))?;
     let data_part = compress::compress(&data_part, file_compress)?;
     flags |= file_compress.flag();
 
@@ -156,6 +162,11 @@ pub fn encode_heightmap(data: &[u8], options: &EncodeOptions) -> Result<Vec<u8>>
         if v.is_nan() {
             continue;
         }
+        if v.is_infinite() {
+            return Err(Error::NonFiniteHeight(
+                "heightmap contains an infinite sample".into(),
+            ));
+        }
         if v < min_height {
             min_height = v;
         }
@@ -189,7 +200,8 @@ pub fn encode_heightmap(data: &[u8], options: &EncodeOptions) -> Result<Vec<u8>>
         }
     }
 
-    let data_size_before_file_compress = data_part.len() as u32;
+    let data_size_before_file_compress = u32::try_from(data_part.len())
+        .map_err(|_| Error::Unsupported("heightmap body exceeds the 32-bit format limit".into()))?;
     let data_part = compress::compress(&data_part, options.file_compress)?;
     flags |= options.file_compress.flag();
 

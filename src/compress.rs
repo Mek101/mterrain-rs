@@ -15,15 +15,6 @@ pub fn compress(data: &[u8], method: FileCompress) -> Result<Vec<u8>> {
     }
 }
 
-/// Decompress `data` with the given file-compression algorithm.
-/// `expected_size` is the uncompressed size stored in the header.
-pub fn decompress(data: &[u8], method: FileCompress) -> Result<Vec<u8>> {
-    match method {
-        FileCompress::None => Ok(data.to_vec()),
-        FileCompress::Zstd => zstd::decode_all(data).map_err(|e| Error::Compression(e.to_string())),
-    }
-}
-
 /// Decompress one frame while allocating at most `max_size + 1` output bytes.
 /// Returns an error if the decoded output exceeds `max_size`.
 pub fn decompress_limited(data: &[u8], method: FileCompress, max_size: usize) -> Result<Vec<u8>> {
@@ -67,7 +58,7 @@ mod tests {
     fn zstd_roundtrip() {
         let data = b"hello world hello world hello world";
         let c = compress(data, FileCompress::Zstd).unwrap();
-        let d = decompress(&c, FileCompress::Zstd).unwrap();
+        let d = decompress_limited(&c, FileCompress::Zstd, data.len()).unwrap();
         assert_eq!(d, data);
     }
 

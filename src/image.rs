@@ -17,9 +17,32 @@ pub fn encode_qoi(data: &[u8], width: u32, format: Format) -> Result<Vec<u8>> {
         .map_err(|e| Error::Image(e.to_string()))
 }
 
-/// Decode a QOI payload back into raw pixels.
-pub fn decode_qoi(data: &[u8], expected_size: usize) -> Result<Vec<u8>> {
-    let (_header, pixels) = qoi::decode_to_vec(data).map_err(|e| Error::Image(e.to_string()))?;
+/// Decode a QOI payload back into raw pixels, verifying that the embedded
+/// width, height, and channel count match the outer header.
+pub fn decode_qoi(data: &[u8], width: u32, format: Format) -> Result<Vec<u8>> {
+    let expected_channels = format
+        .qoi_channels()
+        .ok_or_else(|| Error::Unsupported(format!("QOI does not support {format:?}")))?;
+    let (header, pixels) = qoi::decode_to_vec(data).map_err(|e| Error::Image(e.to_string()))?;
+    if header.width != width || header.height != width {
+        return Err(Error::Image(format!(
+            "QOI dimensions {}x{} do not match expected {width}",
+            header.width, header.height
+        )));
+    }
+    let channels = match header.channels {
+        qoi::Channels::Rgb => 3,
+        qoi::Channels::Rgba => 4,
+    };
+    if channels != expected_channels {
+        return Err(Error::Image(format!(
+            "QOI channels {channels} do not match expected {expected_channels}"
+        )));
+    }
+    let expected_size = (width as usize)
+        .checked_mul(width as usize)
+        .and_then(|n| n.checked_mul(channels as usize))
+        .ok_or_else(|| Error::Image("QOI size overflow".into()))?;
     if pixels.len() != expected_size {
         return Err(Error::BadDataLength {
             expected: expected_size,
@@ -57,8 +80,9 @@ pub fn encode_png(data: &[u8], width: u32, format: Format) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decode a PNG payload back into raw pixels.
-pub fn decode_png(data: &[u8], format: Format, expected_size: usize) -> Result<Vec<u8>> {
+/// Decode a PNG payload back into raw pixels, verifying that the embedded
+/// dimensions match the outer header.
+pub fn decode_png(data: &[u8], width: u32, format: Format) -> Result<Vec<u8>> {
     let decoder = png::Decoder::new(data);
     let mut reader = decoder
         .read_info()
@@ -68,6 +92,13 @@ pub fn decode_png(data: &[u8], format: Format, expected_size: usize) -> Result<V
         .next_frame(&mut buf)
         .map_err(|e| Error::Image(e.to_string()))?;
     let bytes = &buf[..info.buffer_size()];
+
+    if info.width != width || info.height != width {
+        return Err(Error::Image(format!(
+            "PNG dimensions {}x{} do not match expected {width}",
+            info.width, info.height
+        )));
+    }
 
     // Godot's Image::load_png_from_buffer returns data in the image's own
     // format. We need to match the expected pixel layout.
@@ -83,6 +114,10 @@ pub fn decode_png(data: &[u8], format: Format, expected_size: usize) -> Result<V
             info.color_type, info.bit_depth
         )));
     }
+    let expected_size = (width as usize)
+        .checked_mul(width as usize)
+        .and_then(|n| n.checked_mul(format.pixel_size()))
+        .ok_or_else(|| Error::Image("PNG size overflow".into()))?;
     if bytes.len() != expected_size {
         return Err(Error::BadDataLength {
             expected: expected_size,
@@ -90,4 +125,30 @@ pub fn decode_png(data: &[u8], format: Format, expected_size: usize) -> Result<V
         });
     }
     Ok(bytes.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_pixels(width: u32, channels: usize) -> Vec<u8> {
+        (0..(width * width) as usize * channels)
+            .map(|i| (i % 256) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn qoi_geometry_mismatch_rejected() {
+        let data = make_pixels(16, 4);
+        let qoi = encode_qoi(&data, 16, Format::Rgba8).unwrap();
+        assert!(decode_qoi(&qoi, 32, Format::Rgba8).is_err());
+        assert!(decode_qoi(&qoi, 16, Format::Rgb8).is_err());
+    }
+
+    #[test]
+    fn png_geometry_mismatch_rejected() {
+        let data = make_pixels(16, 4);
+        let png = encode_png(&data, 16, Format::Rgba8).unwrap();
+        assert!(decode_png(&png, 32, Format::Rgba8).is_err());
+    }
 }

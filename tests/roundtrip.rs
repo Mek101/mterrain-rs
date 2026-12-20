@@ -203,3 +203,62 @@ fn roundtrip_heightmap_file_compression() {
         }
     }
 }
+
+#[test]
+fn heightmap_rejects_infinite_heights() {
+    let width = 16u32;
+    let mut data = make_heightmap(width, 1.0);
+    data[0..4].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    assert!(encode_heightmap(&data, &EncodeOptions::default()).is_err());
+
+    let mut data = make_heightmap(width, 1.0);
+    data[4..8].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+    assert!(encode_heightmap(&data, &EncodeOptions::default()).is_err());
+}
+
+#[test]
+fn reject_unknown_flags() {
+    let data = make_bytes(16 * 16 * 4);
+    let mut encoded = encode(&data, Format::Rgba8, Compress::None, FileCompress::None).unwrap();
+    encoded[2] |= 0x40; // reserved flag bit
+    assert!(decode(&encoded, false).is_err());
+}
+
+#[test]
+fn reject_qoi_and_png_together() {
+    let data = make_bytes(16 * 16 * 4);
+    let mut encoded = encode(&data, Format::Rgba8, Compress::None, FileCompress::None).unwrap();
+    encoded[2] |= 0x08 | 0x10; // QOI and PNG are mutually exclusive
+    assert!(decode(&encoded, false).is_err());
+}
+
+#[test]
+fn reject_flatten_without_qtq() {
+    let data = make_heightmap(16, 1.0);
+    let opts = EncodeOptions {
+        compress_qtq: false,
+        ..Default::default()
+    };
+    let mut encoded = encode_heightmap(&data, &opts).unwrap();
+    encoded[2] |= 0x02; // FLATTEN without QTQ
+    assert!(decode(&encoded, false).is_err());
+}
+
+#[test]
+fn reject_non_power_of_two_width() {
+    let data = make_bytes(16 * 16 * 4);
+    let mut encoded = encode(&data, Format::Rgba8, Compress::None, FileCompress::None).unwrap();
+    encoded[6] = 15;
+    encoded[7] = 0;
+    assert!(decode(&encoded, false).is_err());
+}
+
+#[test]
+fn decode_rejects_wrong_declared_size() {
+    let width = 16u32;
+    let data = make_bytes((width * width) as usize * 4);
+    let mut encoded = encode(&data, Format::Rgba8, Compress::None, FileCompress::None).unwrap();
+    let wrong = ((width * width * 4) + 4) as u32;
+    encoded[8..12].copy_from_slice(&wrong.to_le_bytes());
+    assert!(decode(&encoded, false).is_err());
+}

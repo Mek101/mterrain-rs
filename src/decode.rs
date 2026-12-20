@@ -45,9 +45,17 @@ impl DecodedImage {
 /// `get_data(name, true)` / `get_heightmap_rf(true)` behavior.
 pub fn decode(payload: &[u8], expand_two_plus_one: bool) -> Result<DecodedImage> {
     let header = Header::parse(payload)?;
+    header.validate()?;
     let body = &payload[header.header_size()..];
     let file_compress = FileCompress::from_flags(header.flags)?;
-    let data = compress::decompress(body, file_compress)?;
+    let declared = header.data_size_before_file_compress as usize;
+    let data = compress::decompress_limited(body, file_compress, declared)?;
+    if data.len() != declared {
+        return Err(Error::BadDataLength {
+            expected: declared,
+            got: data.len(),
+        });
+    }
 
     let pixel_size = header.format.pixel_size();
     let expected_size = (header.width * header.width) as usize * pixel_size;
@@ -56,9 +64,9 @@ pub fn decode(payload: &[u8], expand_two_plus_one: bool) -> Result<DecodedImage>
         decode_heightmap(&header, &data)?
     } else {
         if header.flags & FLAG_COMPRESSION_QOI != 0 {
-            image::decode_qoi(&data, expected_size)?
+            image::decode_qoi(&data, header.width, header.format)?
         } else if header.flags & FLAG_COMPRESSION_PNG != 0 {
-            image::decode_png(&data, header.format, expected_size)?
+            image::decode_png(&data, header.width, header.format)?
         } else {
             if data.len() != expected_size {
                 return Err(Error::BadDataLength {

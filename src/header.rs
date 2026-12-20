@@ -62,6 +62,44 @@ impl Header {
         }
     }
 
+    /// Validate flag/format/width invariants. Called by the decoder after
+    /// parsing a header.
+    pub fn validate(&self) -> Result<()> {
+        if !self.width.is_power_of_two() {
+            return Err(Error::BadWidth(self.width));
+        }
+        if self.is_heightmap() {
+            let unknown = self.flags & !KNOWN_HEIGHTMAP_FLAGS;
+            if unknown != 0 {
+                return Err(Error::BadFlags(format!(
+                    "unknown heightmap flags {unknown:#06x}"
+                )));
+            }
+            if self.format != Format::Rf {
+                return Err(Error::BadFlags("heightmap requires FORMAT_RF".into()));
+            }
+            if self.flags & FLAG_FLATTEN_OLS != 0 && self.flags & FLAG_COMPRESSION_QTQ == 0 {
+                return Err(Error::BadFlags("FLATTEN requires QTQ".into()));
+            }
+        } else {
+            let unknown = self.flags & !KNOWN_IMAGE_FLAGS;
+            if unknown != 0 {
+                return Err(Error::BadFlags(format!(
+                    "unknown image flags {unknown:#06x}"
+                )));
+            }
+            if self.format == Format::Rf {
+                return Err(Error::BadFlags(
+                    "FORMAT_RF requires the heightmap flag".into(),
+                ));
+            }
+            if self.flags & FLAG_COMPRESSION_QOI != 0 && self.flags & FLAG_COMPRESSION_PNG != 0 {
+                return Err(Error::BadFlags("QOI and PNG are mutually exclusive".into()));
+            }
+        }
+        Ok(())
+    }
+
     pub fn parse(data: &[u8]) -> Result<Self> {
         if data.len() < HEADER_SIZE {
             return Err(Error::TooShort {

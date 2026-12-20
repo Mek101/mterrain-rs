@@ -47,6 +47,8 @@ pub enum Error {
     BadQtq(String),
     #[error("invalid FLATTEN data: {0}")]
     BadFlatten(String),
+    #[error("non-finite height sample: {0}")]
+    NonFiniteHeight(String),
     #[error("invalid tile metadata: {0}")]
     BadMetadata(String),
     #[error("blob-tape error: {0}")]
