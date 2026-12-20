@@ -12,9 +12,14 @@ use crate::{Error, Result};
 pub struct Metadata {
     pub count_x: u32,
     pub count_y: u32,
-    pub tile_width: u32,
-    pub tile_height: u32,
+    /// Stored tile side length in pixels (power of two), including the halo border.
+    pub stored_side: u32,
+    /// Total tile halo border in pixels across each axis. The unique logical core
+    /// of each tile is `stored_side - border` pixels.
+    pub border: u8,
+    /// Total map width in pixels, without tile borders.
     pub grid_width: u32,
+    /// Total map height in pixels, without tile borders.
     pub grid_height: u32,
     pub h_scale: f32,
 }
@@ -23,6 +28,11 @@ impl Metadata {
     /// Total number of tiles (and therefore of tile blobs after blob 0).
     pub fn tile_count(self) -> usize {
         (self.count_x as usize) * (self.count_y as usize)
+    }
+
+    /// Logical tile size: the unique (non-halo) core of each tile.
+    pub fn logical_side(self) -> u32 {
+        self.stored_side.saturating_sub(self.border as u32)
     }
 
     /// Blob index (0-based) of tile `(tx, ty)` in the row-major tape layout.
@@ -44,13 +54,13 @@ pub fn write_metadata(metadata: &Metadata) -> Result<Vec<u8>> {
     out[5] = 0; // flags reserved
     write_u32(&mut out, 6, metadata.count_x);
     write_u32(&mut out, 10, metadata.count_y);
-    write_u32(&mut out, 14, metadata.tile_width);
-    write_u32(&mut out, 18, metadata.tile_height);
-    write_u32(&mut out, 22, metadata.grid_width);
-    write_u32(&mut out, 26, metadata.grid_height);
-    write_f32(&mut out, 30, metadata.h_scale);
-    out[34] = TILE_LAYOUT_ROW_MAJOR;
-    // Bytes 35..48 are reserved and left zero.
+    write_u32(&mut out, 14, metadata.stored_side);
+    write_u32(&mut out, 18, metadata.grid_width);
+    write_u32(&mut out, 22, metadata.grid_height);
+    write_f32(&mut out, 26, metadata.h_scale);
+    out[30] = TILE_LAYOUT_ROW_MAJOR;
+    out[31] = metadata.border;
+    // Bytes 32..48 are reserved and left zero.
     Ok(out)
 }
 
@@ -82,10 +92,10 @@ pub fn read_metadata(data: &[u8]) -> Result<Metadata> {
             "reserved metadata flags must be 0".into(),
         ));
     }
-    if data[34] != TILE_LAYOUT_ROW_MAJOR {
+    if data[30] != TILE_LAYOUT_ROW_MAJOR {
         return Err(Error::BadMetadata("unsupported tile layout".into()));
     }
-    if data[35..METADATA_SIZE].iter().any(|&b| b != 0) {
+    if data[32..METADATA_SIZE].iter().any(|&b| b != 0) {
         return Err(Error::BadMetadata(
             "reserved metadata bytes must be 0".into(),
         ));
@@ -94,11 +104,11 @@ pub fn read_metadata(data: &[u8]) -> Result<Metadata> {
     let metadata = Metadata {
         count_x: read_u32(data, 6),
         count_y: read_u32(data, 10),
-        tile_width: read_u32(data, 14),
-        tile_height: read_u32(data, 18),
-        grid_width: read_u32(data, 22),
-        grid_height: read_u32(data, 26),
-        h_scale: read_f32(data, 30),
+        stored_side: read_u32(data, 14),
+        border: data[31],
+        grid_width: read_u32(data, 18),
+        grid_height: read_u32(data, 22),
+        h_scale: read_f32(data, 26),
     };
     validate(&metadata)?;
     Ok(metadata)
@@ -115,13 +125,18 @@ pub(crate) fn validate(metadata: &Metadata) -> Result<()> {
         return Err(Error::BadMetadata("too many tiles for a tape".into()));
     }
     usize::try_from(count).map_err(|_| Error::BadMetadata("tile count overflow".into()))?;
-    if metadata.tile_width < MIN_TILE_SIZE
-        || metadata.tile_width > MAX_TILE_SIZE
-        || !metadata.tile_width.is_power_of_two()
-        || metadata.tile_height != metadata.tile_width
+    if metadata.stored_side < MIN_TILE_SIZE
+        || metadata.stored_side > MAX_TILE_SIZE
+        || !metadata.stored_side.is_power_of_two()
     {
         return Err(Error::BadMetadata(format!(
-            "tile size must be a square power of two in {MIN_TILE_SIZE}..={MAX_TILE_SIZE}"
+            "stored tile size must be a power of two in {MIN_TILE_SIZE}..={MAX_TILE_SIZE}"
+        )));
+    }
+    if metadata.border as u32 >= metadata.stored_side {
+        return Err(Error::BadMetadata(format!(
+            "border {} must leave at least one logical pixel (border < stored width {})",
+            metadata.border, metadata.stored_side
         )));
     }
     if metadata.grid_width == 0 || metadata.grid_height == 0 {
@@ -130,11 +145,11 @@ pub(crate) fn validate(metadata: &Metadata) -> Result<()> {
     if !(metadata.h_scale.is_finite() && metadata.h_scale > 0.0) {
         return Err(Error::BadMetadata("h_scale must be finite and > 0".into()));
     }
-    let expected_x = metadata.grid_width.div_ceil(metadata.tile_width);
-    let expected_y = metadata.grid_height.div_ceil(metadata.tile_height);
+    let expected_x = metadata.grid_width.div_ceil(metadata.logical_side());
+    let expected_y = metadata.grid_height.div_ceil(metadata.logical_side());
     if metadata.count_x != expected_x || metadata.count_y != expected_y {
         return Err(Error::BadMetadata(format!(
-            "tile counts ({}, {}) do not match ceil(grid/tile) = ({}, {})",
+            "tile counts ({}, {}) do not match ceil(grid/logical) = ({}, {})",
             metadata.count_x, metadata.count_y, expected_x, expected_y
         )));
     }

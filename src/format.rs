@@ -130,14 +130,14 @@ impl FileCompress {
 /// Magic for the tiled metadata blob ("MTIL" interpreted little-endian).
 pub const METADATA_MAGIC: u32 = 0x4C49_544D;
 /// Metadata blob format version.
-pub const METADATA_VERSION: u8 = 0;
+pub const METADATA_VERSION: u8 = 1;
 /// Fixed size in bytes of the tiled metadata blob (blob 0).
 pub const METADATA_SIZE: usize = 48;
 /// Fixed size in bytes of a per-tile clear header.
 pub const TILE_HEADER_SIZE: usize = 14;
 /// Minimum tile width/height in pixels (8 is unsafe for FLATTEN).
 pub const MIN_TILE_SIZE: u32 = 16;
-/// Maximum tile width/height in pixels for the v0 tiled format. This keeps raw
+/// Maximum tile width/height in pixels for the tiled format. This keeps raw
 /// tiles at 64 MiB and all current QTQ 32-bit size arithmetic in range.
 pub const MAX_TILE_SIZE: u32 = 4096;
 /// Row-major tile layout id.

@@ -26,8 +26,11 @@ const KNOWN_TILE_FLAGS: u16 = FLAG_FLATTEN_OLS | FLAG_COMPRESSION_QTQ | FLAG_COM
 /// Options controlling tiled heightmap encoding.
 #[derive(Debug, Clone)]
 pub struct TileOptions {
-    /// Tile width/height in pixels; power of two, >= 16.
-    pub tile_size: u32,
+    /// Stored tile width/height in pixels (power of two, >= 16), including the
+    /// halo border. The unique logical core is `stored_side - border`.
+    pub stored_side: u32,
+    /// Total halo border in pixels across each axis.
+    pub border: u8,
     /// Maximum allowed height error for QTQ quantization.
     pub accuracy: f32,
     /// Whether tiles use QTQ quadtree compression (otherwise raw f32).
@@ -41,7 +44,8 @@ pub struct TileOptions {
 impl Default for TileOptions {
     fn default() -> Self {
         Self {
-            tile_size: 64,
+            stored_side: 64,
+            border: 0,
             accuracy: 0.02,
             compress_qtq: true,
             file_compress: FileCompress::Zstd,
@@ -50,23 +54,45 @@ impl Default for TileOptions {
     }
 }
 
+impl TileOptions {
+    /// Logical tile size: the unique (non-halo) core of each tile.
+    pub fn logical_size(&self) -> u32 {
+        self.stored_side.saturating_sub(self.border as u32)
+    }
+}
+
 /// A decoded tile: the full stored grid plus the valid (cropped) extents.
 #[derive(Debug, Clone)]
 pub struct DecodedTile {
     pub tile_x: u32,
     pub tile_y: u32,
-    /// Stored tile width in pixels.
-    pub width: u32,
-    /// Stored tile height in pixels.
-    pub height: u32,
+    /// Stored tile side length in pixels (includes the halo border).
+    pub stored_side: u32,
+    /// Total halo border in pixels across each axis.
+    pub border: u8,
     /// Valid column range within the logical grid.
     pub valid_x: Range<u32>,
     /// Valid row range within the logical grid.
     pub valid_y: Range<u32>,
     pub min_height: f32,
     pub max_height: f32,
-    /// Full stored tile as `width * height * 4` little-endian f32 bytes.
+    /// Full stored tile as `stored_side * stored_side * 4` little-endian
+    /// f32 bytes.
     pub pixels: Vec<u8>,
+}
+
+impl DecodedTile {
+    /// Logical tile size: the unique (non-halo) core of this tile.
+    pub fn logical_width(&self) -> u32 {
+        self.stored_side.saturating_sub(self.border as u32)
+    }
+
+    /// Local pixel coordinates of the logical core's top-left corner within
+    /// the stored `pixels` buffer. The halo is split `border / 2` on the
+    /// left/top and the remainder on the right/bottom.
+    pub fn core_origin(&self) -> (u32, u32) {
+        (self.border as u32 / 2, self.border as u32 / 2)
+    }
 }
 
 /// A blob-tape reader that fetches only the requested tile payloads.
@@ -99,13 +125,14 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         if width == 0 || height == 0 {
             return Err(Error::BadWidth(0));
         }
-        let count_x = width.div_ceil(options.tile_size);
-        let count_y = height.div_ceil(options.tile_size);
+        let logical = options.logical_size();
+        let count_x = width.div_ceil(logical);
+        let count_y = height.div_ceil(logical);
         let metadata = Metadata {
             count_x,
             count_y,
-            tile_width: options.tile_size,
-            tile_height: options.tile_size,
+            stored_side: options.stored_side,
+            border: options.border,
             grid_width: width,
             grid_height: height,
             h_scale: options.h_scale,
@@ -128,16 +155,16 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         })
     }
 
-    /// Encode and append one full tile. `data` is `tile_size * tile_size * 4`
+    /// Encode and append one full tile. `data` is `stored_side * stored_side * 4`
     /// bytes of little-endian f32; edge tiles must be padded with NaN holes by
     /// the caller.
     pub fn add_tile(&mut self, data: &[u8]) -> Result<()> {
         if self.written >= self.total {
             return Err(Error::BadMetadata("too many tiles".into()));
         }
-        let tile_size = self.options.tile_size;
-        let expected = (tile_size as usize)
-            .checked_mul(tile_size as usize)
+        let stored_side = self.options.stored_side;
+        let expected = (stored_side as usize)
+            .checked_mul(stored_side as usize)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| Error::BadMetadata("tile byte length overflow".into()))?;
         if data.len() != expected {
@@ -203,8 +230,7 @@ pub fn decode_tile(
     let max_height = f32::from_le_bytes([record[10], record[11], record[12], record[13]]);
     validate_tile_flags(flags)?;
 
-    let width = metadata.tile_width;
-    let height = metadata.tile_height;
+    let width = metadata.stored_side;
     let (min_body, max_body) = tile_body_bounds(width, flags)?;
     if data_size_before < min_body || data_size_before > max_body {
         return Err(Error::BadDataLength {
@@ -237,7 +263,7 @@ pub fn decode_tile(
         decode_qtq_body(&body, width, flags)?
     } else {
         let expected = (width as usize)
-            .checked_mul(height as usize)
+            .checked_mul(width as usize)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| Error::BadMetadata("tile byte length overflow".into()))?;
         if body.len() != expected {
@@ -249,18 +275,19 @@ pub fn decode_tile(
         body
     };
 
-    let x0 = (tile_x as u64) * (width as u64);
-    let y0 = (tile_y as u64) * (height as u64);
-    let x1 = ((tile_x as u64 + 1) * (width as u64)).min(metadata.grid_width as u64);
-    let y1 = ((tile_y as u64 + 1) * (height as u64)).min(metadata.grid_height as u64);
+    let logical = metadata.logical_side();
+    let x0 = (tile_x as u64) * (logical as u64);
+    let y0 = (tile_y as u64) * (logical as u64);
+    let x1 = ((tile_x as u64 + 1) * (logical as u64)).min(metadata.grid_width as u64);
+    let y1 = ((tile_y as u64 + 1) * (logical as u64)).min(metadata.grid_height as u64);
     let valid_x = (x0 as u32)..(x1 as u32);
     let valid_y = (y0 as u32)..(y1 as u32);
 
     Ok(DecodedTile {
         tile_x,
         tile_y,
-        width,
-        height,
+        stored_side: width,
+        border: metadata.border,
         valid_x,
         valid_y,
         min_height,
@@ -270,10 +297,16 @@ pub fn decode_tile(
 }
 
 fn validate_options(options: &TileOptions) -> Result<()> {
-    let tile = options.tile_size;
+    let tile = options.stored_side;
     if !(MIN_TILE_SIZE..=MAX_TILE_SIZE).contains(&tile) || !tile.is_power_of_two() {
         return Err(Error::BadMetadata(format!(
-            "tile size {tile} must be a power of two in {MIN_TILE_SIZE}..={MAX_TILE_SIZE}"
+            "stored tile size {tile} must be a power of two in {MIN_TILE_SIZE}..={MAX_TILE_SIZE}"
+        )));
+    }
+    if options.border as u32 >= tile {
+        return Err(Error::BadMetadata(format!(
+            "border {} must leave at least one logical pixel (border < stored size {tile})",
+            options.border
         )));
     }
     let bytes = (tile as u64)
@@ -282,7 +315,7 @@ fn validate_options(options: &TileOptions) -> Result<()> {
         .ok_or_else(|| Error::BadMetadata("tile byte length overflow".into()))?;
     if bytes > u32::MAX as u64 {
         return Err(Error::BadMetadata(format!(
-            "tile size {tile} produces a body larger than u32"
+            "stored tile size {tile} produces a body larger than u32"
         )));
     }
     if !(options.accuracy.is_finite() && options.accuracy >= 0.0) {
@@ -310,7 +343,7 @@ fn validate_tile_flags(flags: u16) -> Result<()> {
 }
 
 fn encode_tile_floats(floats: &[f32], options: &TileOptions) -> Result<Vec<u8>> {
-    let tile = options.tile_size;
+    let tile = options.stored_side;
     let mut min = f32::INFINITY;
     let mut max = f32::NEG_INFINITY;
     for &v in floats {
@@ -583,7 +616,7 @@ mod tests {
     }
 
     fn local_float(tile: &DecodedTile, lx: u32, ly: u32) -> f32 {
-        let idx = ((ly * tile.width + lx) as usize) * 4;
+        let idx = ((ly * tile.stored_side + lx) as usize) * 4;
         f32::from_le_bytes([
             tile.pixels[idx],
             tile.pixels[idx + 1],
@@ -612,7 +645,7 @@ mod tests {
         let src_width = width;
         let width = normalize_edge_dimension(width);
         let height = normalize_edge_dimension(height);
-        let tile = opts.tile_size;
+        let tile = opts.stored_side;
         let mut writer =
             TileWriter::new(Cursor::new(Vec::new()), width, height, opts.clone()).unwrap();
 
@@ -632,6 +665,46 @@ mod tests {
                         let src = ((y * src_width + x) as usize) * 4;
                         let dst = (((y - y0) * tile + (x - x0)) as usize) * 4;
                         tile_data[dst..dst + 4].copy_from_slice(&data[src..src + 4]);
+                    }
+                }
+                writer.add_tile(&tile_data).unwrap();
+            }
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// Encode a logical grid with a halo into tape bytes. Each stored tile is
+    /// `stored_side` pixels; its logical core is `stored_side - border`, split
+    /// `border / 2` halo pixels on the left/top and the rest on the right/bottom.
+    /// Any stored pixel mapping outside the map is NaN.
+    fn encode_bordered_grid(data: &[u8], width: u32, height: u32, opts: &TileOptions) -> Vec<u8> {
+        use std::io::Cursor;
+
+        let src_width = width;
+        let width = normalize_edge_dimension(width);
+        let height = normalize_edge_dimension(height);
+        let stored = opts.stored_side;
+        let left = opts.border as u32 / 2;
+        let logical = opts.logical_size();
+        let nan = f32::NAN.to_le_bytes();
+        let mut writer =
+            TileWriter::new(Cursor::new(Vec::new()), width, height, opts.clone()).unwrap();
+
+        for ty in 0..height.div_ceil(logical) {
+            for tx in 0..width.div_ceil(logical) {
+                let mut tile_data = vec![0u8; (stored * stored * 4) as usize];
+                for chunk in tile_data.as_chunks_mut::<4>().0 {
+                    *chunk = nan;
+                }
+                for sy in 0..stored {
+                    for sx in 0..stored {
+                        let gx = (tx as i64) * (logical as i64) + (sx as i64) - (left as i64);
+                        let gy = (ty as i64) * (logical as i64) + (sy as i64) - (left as i64);
+                        if gx >= 0 && gy >= 0 && (gx as u32) < width && (gy as u32) < height {
+                            let src = ((gy as u32 * src_width + gx as u32) as usize) * 4;
+                            let dst = ((sy * stored + sx) as usize) * 4;
+                            tile_data[dst..dst + 4].copy_from_slice(&data[src..src + 4]);
+                        }
                     }
                 }
                 writer.add_tile(&tile_data).unwrap();
@@ -709,8 +782,8 @@ mod tests {
         let m = Metadata {
             count_x: 4,
             count_y: 2,
-            tile_width: 64,
-            tile_height: 64,
+            stored_side: 64,
+            border: 0,
             grid_width: 250,
             grid_height: 120,
             h_scale: 2.5,
@@ -718,8 +791,9 @@ mod tests {
         let bytes = write_metadata(&m).unwrap();
         assert_eq!(bytes.len(), 48);
         assert_eq!(&bytes[0..4], &[0x4D, 0x54, 0x49, 0x4C]);
-        assert_eq!(bytes[4], 0);
-        assert_eq!(bytes[34], 0);
+        assert_eq!(bytes[4], 1); // metadata version
+        assert_eq!(bytes[30], 0); // row-major layout
+        assert_eq!(bytes[31], 0); // border
         assert_eq!(read_metadata(&bytes).unwrap(), m);
     }
 
@@ -728,8 +802,8 @@ mod tests {
         let m = Metadata {
             count_x: 5, // 250 / 64 = 3.9 -> ceil is 4
             count_y: 2,
-            tile_width: 64,
-            tile_height: 64,
+            stored_side: 64,
+            border: 0,
             grid_width: 250,
             grid_height: 120,
             h_scale: 1.0,
@@ -742,7 +816,7 @@ mod tests {
         let (w, h) = (50u32, 30u32);
         let data = make_grid(w, h);
         let opts = TileOptions {
-            tile_size: 16,
+            stored_side: 16,
             compress_qtq: false,
             file_compress: FileCompress::None,
             ..Default::default()
@@ -754,10 +828,10 @@ mod tests {
         assert_eq!(tiles.len(), 8);
 
         for tile in &tiles {
-            let x0 = tile.tile_x * tile.width;
-            let y0 = tile.tile_y * tile.height;
-            for ly in 0..tile.height {
-                for lx in 0..tile.width {
+            let x0 = tile.tile_x * tile.stored_side;
+            let y0 = tile.tile_y * tile.stored_side;
+            for ly in 0..tile.stored_side {
+                for lx in 0..tile.stored_side {
                     let gx = x0 + lx;
                     let gy = y0 + ly;
                     let got = local_float(tile, lx, ly);
@@ -777,7 +851,8 @@ mod tests {
         let (w, h) = (64u32, 64u32);
         let data = make_grid(w, h);
         let opts = TileOptions {
-            tile_size: 32,
+            stored_side: 32,
+            border: 0,
             compress_qtq: true,
             file_compress: FileCompress::None,
             accuracy: 0.05,
@@ -786,10 +861,10 @@ mod tests {
         let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
         for tile in &tiles {
-            let x0 = tile.tile_x * tile.width;
-            let y0 = tile.tile_y * tile.height;
-            for ly in 0..tile.height {
-                for lx in 0..tile.width {
+            let x0 = tile.tile_x * tile.stored_side;
+            let y0 = tile.tile_y * tile.stored_side;
+            for ly in 0..tile.stored_side {
+                for lx in 0..tile.stored_side {
                     let gx = x0 + lx;
                     let gy = y0 + ly;
                     let got = local_float(tile, lx, ly);
@@ -812,7 +887,7 @@ mod tests {
         let (w, h) = (32u32, 32u32);
         let data = make_grid(w, h);
         let opts = TileOptions {
-            tile_size: 16,
+            stored_side: 16,
             compress_qtq: false,
             file_compress: FileCompress::Zstd,
             ..Default::default()
@@ -820,10 +895,10 @@ mod tests {
         let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
         for tile in &tiles {
-            let x0 = tile.tile_x * tile.width;
-            let y0 = tile.tile_y * tile.height;
-            for ly in 0..tile.height {
-                for lx in 0..tile.width {
+            let x0 = tile.tile_x * tile.stored_side;
+            let y0 = tile.tile_y * tile.stored_side;
+            for ly in 0..tile.stored_side {
+                for lx in 0..tile.stored_side {
                     let got = local_float(tile, lx, ly);
                     let expected = (x0 + lx + y0 + ly) as f32 * 0.1;
                     assert_eq!(got, expected);
@@ -845,7 +920,7 @@ mod tests {
             .flat_map(|_| nan.iter().copied())
             .collect();
         let opts = TileOptions {
-            tile_size: 16,
+            stored_side: 16,
             compress_qtq: true,
             file_compress: FileCompress::None,
             ..Default::default()
@@ -867,8 +942,8 @@ mod tests {
         let m = Metadata {
             count_x: 1,
             count_y: 1,
-            tile_width: 16,
-            tile_height: 16,
+            stored_side: 16,
+            border: 0,
             grid_width: 16,
             grid_height: 16,
             h_scale: 1.0,
@@ -889,8 +964,8 @@ mod tests {
         let m = Metadata {
             count_x: 1,
             count_y: 1,
-            tile_width: 16,
-            tile_height: 16,
+            stored_side: 16,
+            border: 0,
             grid_width: 16,
             grid_height: 16,
             h_scale: 1.0,
@@ -913,7 +988,7 @@ mod tests {
         let (w, h) = (40u32, 24u32);
         let data = make_grid(w, h);
         let opts = TileOptions {
-            tile_size: 16,
+            stored_side: 16,
             compress_qtq: false,
             file_compress: FileCompress::Zstd,
             ..Default::default()
@@ -934,8 +1009,8 @@ mod tests {
         let m = Metadata {
             count_x: 1,
             count_y: 1,
-            tile_width: 16,
-            tile_height: 16,
+            stored_side: 16,
+            border: 0,
             grid_width: 16,
             grid_height: 16,
             h_scale: 1.0,
@@ -949,7 +1024,7 @@ mod tests {
     fn golden_raw_tile_header() {
         let data = make_grid(16, 16);
         let opts = TileOptions {
-            tile_size: 16,
+            stored_side: 16,
             compress_qtq: false,
             file_compress: FileCompress::None,
             ..Default::default()
@@ -973,7 +1048,8 @@ mod tests {
             }
         }
         let opts = TileOptions {
-            tile_size: 32,
+            stored_side: 32,
+            border: 0,
             compress_qtq: true,
             file_compress: FileCompress::None,
             accuracy: 0.5,
@@ -999,7 +1075,8 @@ mod tests {
         data[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
         data[4 * 7..4 * 8].copy_from_slice(&f32::NAN.to_le_bytes());
         let opts = TileOptions {
-            tile_size: 16,
+            stored_side: 16,
+            border: 0,
             compress_qtq: true,
             file_compress: FileCompress::Zstd,
             accuracy: 0.05,
@@ -1025,7 +1102,8 @@ mod tests {
             }
         }
         let opts = TileOptions {
-            tile_size: 16,
+            stored_side: 16,
+            border: 0,
             compress_qtq: true,
             file_compress: FileCompress::None,
             accuracy: 0.5,
@@ -1048,7 +1126,7 @@ mod tests {
     fn qtq_trailing_garbage_is_rejected() {
         let data = make_grid(16, 16);
         let opts = TileOptions {
-            tile_size: 16,
+            stored_side: 16,
             compress_qtq: true,
             file_compress: FileCompress::None,
             ..Default::default()
@@ -1066,7 +1144,7 @@ mod tests {
     fn zstd_trailing_garbage_is_rejected() {
         let data = make_grid(16, 16);
         let opts = TileOptions {
-            tile_size: 16,
+            stored_side: 16,
             compress_qtq: false,
             file_compress: FileCompress::Zstd,
             ..Default::default()
@@ -1083,7 +1161,7 @@ mod tests {
     fn declared_size_is_checked_before_zstd_decode() {
         let data = make_grid(16, 16);
         let opts = TileOptions {
-            tile_size: 16,
+            stored_side: 16,
             compress_qtq: false,
             file_compress: FileCompress::Zstd,
             ..Default::default()
@@ -1100,8 +1178,8 @@ mod tests {
         let mut m = Metadata {
             count_x: 1,
             count_y: 1,
-            tile_width: 16,
-            tile_height: 16,
+            stored_side: 16,
+            border: 0,
             grid_width: 16,
             grid_height: 16,
             h_scale: 1.0,
@@ -1110,8 +1188,8 @@ mod tests {
         assert_eq!(m.blob_index(0, 0), Some(1));
         assert_eq!(m.blob_index(1, 0), None);
         assert!(decode_tile(&[], &m, 1, 0).is_err());
-        m.tile_width = 0;
-        m.tile_height = 0;
+        m.stored_side = 0;
+        m.stored_side = 0;
         assert!(decode_tile(&[], &m, 0, 0).is_err());
     }
 
@@ -1122,7 +1200,7 @@ mod tests {
         let (w, h) = (40u32, 24u32);
         let data = make_grid(w, h);
         let opts = TileOptions {
-            tile_size: 16,
+            stored_side: 16,
             compress_qtq: false,
             file_compress: FileCompress::Zstd,
             ..Default::default()
@@ -1144,7 +1222,7 @@ mod tests {
         let (w, h) = (16u32, 16u32);
         let data = make_grid(w, h);
         let opts = TileOptions {
-            tile_size: 16,
+            stored_side: 16,
             compress_qtq: false,
             file_compress: FileCompress::None,
             ..Default::default()
@@ -1179,7 +1257,7 @@ mod tests {
 
         let data = make_grid(17, 17);
         let opts = TileOptions {
-            tile_size: 16,
+            stored_side: 16,
             compress_qtq: false,
             file_compress: FileCompress::None,
             ..Default::default()
@@ -1201,7 +1279,7 @@ mod tests {
         assert_eq!((metadata.grid_width, metadata.grid_height), (16, 16));
         assert_eq!((metadata.count_x, metadata.count_y), (1, 1));
         let tile = decode_tile(&blobs[1], &metadata, 0, 0).unwrap();
-        assert_eq!((tile.width, tile.height), (16, 16));
+        assert_eq!((tile.stored_side, tile.stored_side), (16, 16));
         for y in 0..16 {
             for x in 0..16 {
                 assert_eq!(local_float(&tile, x, y), (x + y) as f32 * 0.1);
@@ -1214,15 +1292,15 @@ mod tests {
         use std::io::Cursor;
 
         let opts = TileOptions {
-            tile_size: 8192,
+            stored_side: 8192,
             ..Default::default()
         };
         assert!(TileWriter::new(Cursor::new(Vec::new()), 16, 16, opts).is_err());
         let m = Metadata {
             count_x: 1,
             count_y: 1,
-            tile_width: 8192,
-            tile_height: 8192,
+            stored_side: 8192,
+            border: 0,
             grid_width: 16,
             grid_height: 16,
             h_scale: 1.0,
@@ -1237,5 +1315,115 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn bordered_raw_roundtrip_and_sizes() {
+        let (w, h) = (24u32, 12u32);
+        let data = make_grid(w, h);
+        let opts = TileOptions {
+            stored_side: 16,
+            border: 4,
+            compress_qtq: false,
+            file_compress: FileCompress::None,
+            ..Default::default()
+        };
+        assert_eq!(opts.logical_size(), 12);
+        let blobs = tape_blobs(&encode_bordered_grid(&data, w, h, &opts));
+        let meta = read_metadata(&blobs[0]).unwrap();
+        assert_eq!(meta.stored_side, 16);
+        assert_eq!(meta.border, 4);
+        assert_eq!(meta.logical_side(), 12);
+        assert_eq!((meta.count_x, meta.count_y), (2, 1));
+
+        let tiles = decode_all(&blobs);
+        assert_eq!(tiles.len(), 2);
+        for tile in &tiles {
+            assert_eq!(tile.stored_side, 16);
+            assert_eq!(tile.logical_width(), 12);
+            assert_eq!(tile.core_origin(), (2, 2));
+            let core = tile.core_origin();
+            for sy in 0..tile.stored_side {
+                for sx in 0..tile.stored_side {
+                    let gx = (tile.tile_x as i64) * 12 + (sx as i64) - (core.0 as i64);
+                    let gy = (tile.tile_y as i64) * 12 + (sy as i64) - (core.1 as i64);
+                    let got = local_float(tile, sx, sy);
+                    if gx >= 0 && gy >= 0 && (gx as u32) < w && (gy as u32) < h {
+                        let expected = (gx as u32 + gy as u32) as f32 * 0.1;
+                        assert_eq!(
+                            got, expected,
+                            "tile ({},{}) local ({sx},{sy})",
+                            tile.tile_x, tile.tile_y
+                        );
+                    } else {
+                        assert!(got.is_nan(), "outside-map halo should be NaN");
+                    }
+                }
+            }
+        }
+        assert_eq!(tiles[0].valid_x, 0..12);
+        assert_eq!(tiles[1].valid_x, 12..24);
+        assert_eq!(tiles[0].valid_y, 0..12);
+        assert_eq!(tiles[1].valid_y, 0..12);
+    }
+
+    #[test]
+    fn bordered_qtq_zstd_roundtrip() {
+        let (w, h) = (24u32, 24u32);
+        let data = make_grid(w, h);
+        let opts = TileOptions {
+            stored_side: 16,
+            border: 4,
+            compress_qtq: true,
+            file_compress: FileCompress::Zstd,
+            accuracy: 0.05,
+            h_scale: 1.0,
+        };
+        let blobs = tape_blobs(&encode_bordered_grid(&data, w, h, &opts));
+        let tiles = decode_all(&blobs);
+        assert_eq!(tiles.len(), 4);
+        for tile in &tiles {
+            let core = tile.core_origin();
+            for sy in 0..tile.stored_side {
+                for sx in 0..tile.stored_side {
+                    let gx = (tile.tile_x as i64) * 12 + (sx as i64) - (core.0 as i64);
+                    let gy = (tile.tile_y as i64) * 12 + (sy as i64) - (core.1 as i64);
+                    let got = local_float(tile, sx, sy);
+                    if gx >= 0 && gy >= 0 && (gx as u32) < w && (gy as u32) < h {
+                        let expected = (gx as u32 + gy as u32) as f32 * 0.1;
+                        assert!(
+                            (got - expected).abs() < 0.1,
+                            "tile ({},{}) local ({sx},{sy}) got {got} expected {expected}",
+                            tile.tile_x,
+                            tile.tile_y
+                        );
+                    } else {
+                        assert!(got.is_nan());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn border_validation_rejected() {
+        use std::io::Cursor;
+
+        let opts = TileOptions {
+            stored_side: 16,
+            border: 16,
+            ..Default::default()
+        };
+        assert!(TileWriter::new(Cursor::new(Vec::new()), 16, 16, opts).is_err());
+        let m = Metadata {
+            count_x: 1,
+            count_y: 1,
+            stored_side: 16,
+            border: 16,
+            grid_width: 16,
+            grid_height: 16,
+            h_scale: 1.0,
+        };
+        assert!(write_metadata(&m).is_err());
     }
 }
