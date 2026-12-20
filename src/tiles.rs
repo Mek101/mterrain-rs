@@ -608,7 +608,10 @@ impl<R: Read + Seek> TileReader<R> {
             .metadata
             .blob_index(tile_x, tile_y)
             .ok_or_else(|| Error::BadMetadata("tile coordinates out of range".into()))?;
-        let blob = self.reader.open_blob_with(index, self.verify).map_err(tape_err)?;
+        let blob = self
+            .reader
+            .open_blob_with(index, self.verify)
+            .map_err(tape_err)?;
         let record = read_blob_stream(blob)?;
         decode_tile(&record, &self.metadata, tile_x, tile_y)
     }
@@ -621,7 +624,10 @@ impl<R: ReadAt> TileReader<R> {
             .metadata
             .blob_index(tile_x, tile_y)
             .ok_or_else(|| Error::BadMetadata("tile coordinates out of range".into()))?;
-        let blob = self.reader.open_blob_at_with(index, self.verify).map_err(tape_err)?;
+        let blob = self
+            .reader
+            .open_blob_at_with(index, self.verify)
+            .map_err(tape_err)?;
         let record = read_blob_stream(blob)?;
         decode_tile(&record, &self.metadata, tile_x, tile_y)
     }

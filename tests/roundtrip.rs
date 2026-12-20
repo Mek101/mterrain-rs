@@ -56,14 +56,13 @@ fn roundtrip_png() {
 
 #[test]
 fn roundtrip_file_compression() {
-    for fc in [FileCompress::Zstd] {
-        let width = 16u32;
-        let format = Format::Rgba8;
-        let data = make_bytes((width * width) as usize * format.pixel_size());
-        let encoded = encode(&data, format, Compress::Qoi, fc).unwrap();
-        let decoded = decode(&encoded, false).unwrap();
-        assert_eq!(decoded.pixels, data, "file compression {fc:?}");
-    }
+    let fc = FileCompress::Zstd;
+    let width = 16u32;
+    let format = Format::Rgba8;
+    let data = make_bytes((width * width) as usize * format.pixel_size());
+    let encoded = encode(&data, format, Compress::Qoi, fc).unwrap();
+    let decoded = decode(&encoded, false).unwrap();
+    assert_eq!(decoded.pixels, data, "file compression {fc:?}");
 }
 
 #[test]
@@ -80,8 +79,10 @@ fn roundtrip_heightmap_qtq() {
     assert_eq!(decoded.format, Format::Rf);
     assert_eq!(decoded.width, width);
     let original: Vec<f32> = data
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     let decoded_f = decoded.as_f32_slice().unwrap();
     for (a, b) in original.iter().zip(decoded_f.iter()) {
@@ -102,8 +103,10 @@ fn roundtrip_heightmap_flatten() {
     let encoded = encode_heightmap(&data, &options).unwrap();
     let decoded = decode(&encoded, false).unwrap();
     let original: Vec<f32> = data
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     let decoded_f = decoded.as_f32_slice().unwrap();
     for (a, b) in original.iter().zip(decoded_f.iter()) {
@@ -189,8 +192,10 @@ fn roundtrip_heightmap_file_compression() {
         let encoded = encode_heightmap(&data, &options).unwrap();
         let decoded = decode(&encoded, false).unwrap();
         let original: Vec<f32> = data
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         let decoded_f = decoded.as_f32_slice().unwrap();
         for (a, b) in original.iter().zip(decoded_f.iter()) {

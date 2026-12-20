@@ -46,7 +46,7 @@ pub fn encode(
         ));
     }
     let pixel_size = format.pixel_size();
-    if data.len() % pixel_size != 0 {
+    if !data.len().is_multiple_of(pixel_size) {
         return Err(Error::BadDataLength {
             expected: data.len() / pixel_size * pixel_size,
             got: data.len(),
@@ -105,7 +105,7 @@ pub fn encode(
 /// trailing edge column/row is dropped, matching the upstream behavior).
 pub fn encode_heightmap(data: &[u8], options: &EncodeOptions) -> Result<Vec<u8>> {
     const PIXEL_SIZE: usize = 4;
-    if data.len() % PIXEL_SIZE != 0 {
+    if !data.len().is_multiple_of(PIXEL_SIZE) {
         return Err(Error::BadDataLength {
             expected: data.len() / PIXEL_SIZE * PIXEL_SIZE,
             got: data.len(),
@@ -139,8 +139,10 @@ pub fn encode_heightmap(data: &[u8], options: &EncodeOptions) -> Result<Vec<u8>>
         width = new_width;
     } else if width.is_power_of_two() {
         final_data = data
-            .chunks_exact(PIXEL_SIZE)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<PIXEL_SIZE>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
     } else {
         return Err(Error::BadWidth(width));

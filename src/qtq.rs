@@ -210,14 +210,14 @@ impl<'a> EncNode<'a> {
         let mut size = self.block_head_size();
         let px = self.region.pixel_amount();
         let acc = self.accuracy as f64;
-        if px % 4 == 0 {
+        if px.is_multiple_of(4) {
             let max = if self.has_hole { HU2_MAX } else { U2_MAX };
             if dh / max as f64 <= acc {
                 self.data_encoding = DATA_ENCODE_U2;
                 return size + px / 4;
             }
         }
-        if px % 2 == 0 {
+        if px.is_multiple_of(2) {
             let max = if self.has_hole { HU4_MAX } else { U4_MAX };
             if dh / max as f64 <= acc {
                 self.data_encoding = DATA_ENCODE_U4;
