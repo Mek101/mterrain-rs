@@ -22,10 +22,7 @@ pub use decode::{DecodedImage, decode};
 pub use encode::{EncodeOptions, encode, encode_heightmap};
 pub use format::{Compress, FileCompress, Format};
 pub use metadata::{Metadata, read_metadata, write_metadata};
-pub use tiles::{
-    DecodedMap, DecodedTile, TileOptions, TileReader, decode_map, decode_tile, decode_tiles,
-    encode_map, encode_tiles, read_tape, write_tape,
-};
+pub use tiles::{DecodedTile, TileOptions, TileReader, TileWriter, decode_tile};
 
 use thiserror::Error;
 

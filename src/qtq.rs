@@ -840,7 +840,7 @@ impl DecNode {
 /// The entire input must be consumed by the QTQ tree; trailing bytes are
 /// rejected.
 pub fn decompress_qtq(input: &[u8], width: u32) -> Result<Vec<f32>> {
-    let (data, consumed) = decompress_qtq_exact(input, width)?;
+    let (data, consumed) = decompress_qtq_counted(input, width)?;
     if consumed != input.len() {
         return Err(Error::BadQtq(format!(
             "trailing bytes after QTQ tree: consumed {consumed} of {}",
@@ -852,7 +852,7 @@ pub fn decompress_qtq(input: &[u8], width: u32) -> Result<Vec<f32>> {
 
 /// Decompress QTQ and return the number of consumed input bytes. Used by the
 /// tiled format to account for a preceding FLATTEN header.
-pub(crate) fn decompress_qtq_exact(input: &[u8], width: u32) -> Result<(Vec<f32>, usize)> {
+pub(crate) fn decompress_qtq_counted(input: &[u8], width: u32) -> Result<(Vec<f32>, usize)> {
     if width < 2 || !width.is_power_of_two() {
         return Err(Error::BadWidth(width));
     }
