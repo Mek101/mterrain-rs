@@ -608,7 +608,8 @@ impl<R: Read + Seek> TileReader<R> {
             .metadata
             .blob_index(tile_x, tile_y)
             .ok_or_else(|| Error::BadMetadata("tile coordinates out of range".into()))?;
-        let record = read_blob_with(&mut self.reader, index, self.verify)?;
+        let blob = self.reader.open_blob_with(index, self.verify).map_err(tape_err)?;
+        let record = read_blob_stream(blob)?;
         decode_tile(&record, &self.metadata, tile_x, tile_y)
     }
 }
@@ -620,7 +621,8 @@ impl<R: ReadAt> TileReader<R> {
             .metadata
             .blob_index(tile_x, tile_y)
             .ok_or_else(|| Error::BadMetadata("tile coordinates out of range".into()))?;
-        let record = read_blob_at_with(&self.reader, index, self.verify)?;
+        let blob = self.reader.open_blob_at_with(index, self.verify).map_err(tape_err)?;
+        let record = read_blob_stream(blob)?;
         decode_tile(&record, &self.metadata, tile_x, tile_y)
     }
 }
@@ -651,26 +653,13 @@ fn tape_err(e: blob_tape::Error) -> Error {
     Error::Tape(e.to_string())
 }
 
-/// Read blob `index` fully into memory, verifying its checksum only if `verify`.
-fn read_blob_with<R: Read + Seek>(
-    reader: &mut blob_tape::Reader<R>,
-    index: usize,
-    verify: bool,
-) -> Result<Vec<u8>> {
-    let mut blob = reader.open_blob_with(index, verify).map_err(tape_err)?;
-    let mut out = Vec::with_capacity(blob.len() as usize);
-    blob.read_to_end(&mut out).map_err(tape_io_err)?;
-    Ok(out)
-}
-
-/// Positional variant of `read_blob_with`, usable concurrently through `&self`.
-fn read_blob_at_with<R: ReadAt>(
-    reader: &blob_tape::Reader<R>,
-    index: usize,
-    verify: bool,
-) -> Result<Vec<u8>> {
-    let mut blob = reader.open_blob_at_with(index, verify).map_err(tape_err)?;
-    let mut out = Vec::with_capacity(blob.len() as usize);
+/// Drain a blob stream fully into memory, mapping wrapped blob-tape errors
+/// back to the crate error.
+// `ponytail:` no `with_capacity` here; `read_to_end` grows geometrically and
+// the extra reallocations only matter for raw (uncompressed) tiles near the
+// 64 MiB cap. Re-add a capacity hint if that path shows up in profiles.
+fn read_blob_stream(mut blob: impl Read) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
     blob.read_to_end(&mut out).map_err(tape_io_err)?;
     Ok(out)
 }
