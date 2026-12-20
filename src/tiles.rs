@@ -88,16 +88,9 @@ pub struct DecodedTile {
 }
 
 impl DecodedTile {
-    /// Logical tile size: the unique (non-halo) core of this tile.
-    pub fn logical_width(&self) -> u32 {
+    /// Logical tile side size: the unique (non-halo) core of this tile.
+    pub fn logical_side(&self) -> u32 {
         self.stored_side.saturating_sub(self.border as u32)
-    }
-
-    /// Local pixel coordinates of the logical core's top-left corner within
-    /// the stored `pixels` buffer. The halo is split `border / 2` on the
-    /// left/top and the remainder on the right/bottom.
-    pub fn core_origin(&self) -> (u32, u32) {
-        (self.border as u32 / 2, self.border as u32 / 2)
     }
 }
 
@@ -1380,13 +1373,12 @@ mod tests {
         assert_eq!(tiles.len(), 2);
         for tile in &tiles {
             assert_eq!(tile.stored_side, 16);
-            assert_eq!(tile.logical_width(), 12);
-            assert_eq!(tile.core_origin(), (2, 2));
-            let core = tile.core_origin();
+            assert_eq!(tile.logical_side(), 12);
+            let core = tile.border as u32 / 2;
             for sy in 0..tile.stored_side {
                 for sx in 0..tile.stored_side {
-                    let gx = (tile.tile_x as i64) * 12 + (sx as i64) - (core.0 as i64);
-                    let gy = (tile.tile_y as i64) * 12 + (sy as i64) - (core.1 as i64);
+                    let gx = (tile.tile_x as i64) * 12 + (sx as i64) - (core as i64);
+                    let gy = (tile.tile_y as i64) * 12 + (sy as i64) - (core as i64);
                     let got = local_float(tile, sx, sy);
                     if gx >= 0 && gy >= 0 && (gx as u32) < w && (gy as u32) < h {
                         let expected = (gx as u32 + gy as u32) as f32 * 0.1;
@@ -1425,11 +1417,11 @@ mod tests {
         let tiles = decode_all(&blobs);
         assert_eq!(tiles.len(), 4);
         for tile in &tiles {
-            let core = tile.core_origin();
+            let core = tile.border as u32 / 2;
             for sy in 0..tile.stored_side {
                 for sx in 0..tile.stored_side {
-                    let gx = (tile.tile_x as i64) * 12 + (sx as i64) - (core.0 as i64);
-                    let gy = (tile.tile_y as i64) * 12 + (sy as i64) - (core.1 as i64);
+                    let gx = (tile.tile_x as i64) * 12 + (sx as i64) - (core as i64);
+                    let gy = (tile.tile_y as i64) * 12 + (sy as i64) - (core as i64);
                     let got = local_float(tile, sx, sy);
                     if gx >= 0 && gy >= 0 && (gx as u32) < w && (gy as u32) < h {
                         let expected = (gx as u32 + gy as u32) as f32 * 0.1;
