@@ -41,6 +41,8 @@ pub struct TileOptions {
     pub vertical_scale: f32,
     /// World units per pixel horizontally, stored in the metadata.
     pub horizontal_scale: f32,
+    /// Sea-level height in world units, stored in the metadata;
+    pub height_offset: f32,
 }
 
 impl Default for TileOptions {
@@ -53,6 +55,7 @@ impl Default for TileOptions {
             file_compress: FileCompress::Zstd,
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
+            height_offset: 0.0,
         }
     }
 }
@@ -140,6 +143,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
             grid_height: height,
             vertical_scale: options.vertical_scale,
             horizontal_scale: options.horizontal_scale,
+            height_offset: options.height_offset,
         };
         metadata::validate(&metadata)?;
         let tile_count = metadata.tile_count();
@@ -336,6 +340,9 @@ fn validate_options(options: &TileOptions) -> Result<()> {
         return Err(Error::BadMetadata(
             "horizontal_scale must be finite and > 0".into(),
         ));
+    }
+    if !options.height_offset.is_finite() {
+        return Err(Error::BadMetadata("height_offset must be finite".into()));
     }
     Ok(())
 }
@@ -799,6 +806,7 @@ mod tests {
             grid_height: 120,
             vertical_scale: 2.5,
             horizontal_scale: 2.5,
+            height_offset: 0.0,
         };
         let bytes = write_metadata(&m).unwrap();
         assert_eq!(bytes.len(), 48);
@@ -820,6 +828,7 @@ mod tests {
             grid_height: 120,
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
+            height_offset: 0.0,
         };
         assert!(write_metadata(&m).is_err());
     }
@@ -871,6 +880,7 @@ mod tests {
             accuracy: 0.05,
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
+            height_offset: 0.0,
         };
         let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
@@ -962,6 +972,7 @@ mod tests {
             grid_height: 16,
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
+            height_offset: 0.0,
         };
         let record = {
             let mut r = Vec::new();
@@ -985,6 +996,7 @@ mod tests {
             grid_height: 16,
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
+            height_offset: 0.0,
         };
         let record = {
             let mut r = Vec::new();
@@ -1031,6 +1043,7 @@ mod tests {
             grid_height: 16,
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
+            height_offset: 0.0,
         };
         let mut bytes = write_metadata(&m).unwrap();
         bytes.push(0);
@@ -1072,6 +1085,7 @@ mod tests {
             accuracy: 0.5,
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
+            height_offset: 0.0,
         };
         let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
         let flags = u16::from_le_bytes([blobs[1][0], blobs[1][1]]);
@@ -1100,6 +1114,7 @@ mod tests {
             accuracy: 0.05,
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
+            height_offset: 0.0,
         };
         let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
@@ -1128,6 +1143,7 @@ mod tests {
             accuracy: 0.5,
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
+            height_offset: 0.0,
         };
         let blobs = tape_blobs(&encode_grid(&data, 16, 16, &opts));
         let mut record = blobs[1].clone();
@@ -1204,6 +1220,7 @@ mod tests {
             grid_height: 16,
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
+            height_offset: 0.0,
         };
         assert_eq!(m.tile_count(), 1);
         assert_eq!(m.blob_index(0, 0), Some(1));
@@ -1326,6 +1343,7 @@ mod tests {
             grid_height: 16,
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
+            height_offset: 0.0,
         };
         assert!(write_metadata(&m).is_err());
         assert!(
@@ -1401,6 +1419,7 @@ mod tests {
             accuracy: 0.05,
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
+            height_offset: 0.0,
         };
         let blobs = tape_blobs(&encode_bordered_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
@@ -1447,6 +1466,7 @@ mod tests {
             grid_height: 16,
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
+            height_offset: 0.0,
         };
         assert!(write_metadata(&m).is_err());
     }

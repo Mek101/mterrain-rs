@@ -25,6 +25,8 @@ pub struct Metadata {
     pub vertical_scale: f32,
     /// World units per pixel horizontally.
     pub horizontal_scale: f32,
+    /// Sea-level height in world units.
+    pub height_offset: f32,
 }
 
 impl Metadata {
@@ -64,7 +66,8 @@ pub fn write_metadata(metadata: &Metadata) -> Result<Vec<u8>> {
     out[30] = TILE_LAYOUT_ROW_MAJOR;
     out[31] = metadata.border;
     write_f32(&mut out, 32, metadata.horizontal_scale);
-    // Bytes 36..48 are reserved and left zero.
+    write_f32(&mut out, 36, metadata.height_offset);
+    // Bytes 40..48 are reserved and left zero.
     Ok(out)
 }
 
@@ -99,7 +102,7 @@ pub fn read_metadata(data: &[u8]) -> Result<Metadata> {
     if data[30] != TILE_LAYOUT_ROW_MAJOR {
         return Err(Error::BadMetadata("unsupported tile layout".into()));
     }
-    if data[36..METADATA_SIZE].iter().any(|&b| b != 0) {
+    if data[40..METADATA_SIZE].iter().any(|&b| b != 0) {
         return Err(Error::BadMetadata(
             "reserved metadata bytes must be 0".into(),
         ));
@@ -114,6 +117,7 @@ pub fn read_metadata(data: &[u8]) -> Result<Metadata> {
         grid_height: read_u32(data, 22),
         vertical_scale: read_f32(data, 26),
         horizontal_scale: read_f32(data, 32),
+        height_offset: read_f32(data, 36),
     };
     validate(&metadata)?;
     Ok(metadata)
@@ -156,6 +160,9 @@ pub(crate) fn validate(metadata: &Metadata) -> Result<()> {
         return Err(Error::BadMetadata(
             "horizontal_scale must be finite and > 0".into(),
         ));
+    }
+    if !metadata.height_offset.is_finite() {
+        return Err(Error::BadMetadata("height_offset must be finite".into()));
     }
     let expected_x = metadata.grid_width.div_ceil(metadata.logical_side());
     let expected_y = metadata.grid_height.div_ceil(metadata.logical_side());
