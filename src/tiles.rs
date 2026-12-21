@@ -27,10 +27,11 @@ const KNOWN_TILE_FLAGS: u16 = FLAG_FLATTEN_OLS | FLAG_COMPRESSION_QTQ | FLAG_COM
 /// Options controlling tiled heightmap encoding.
 #[derive(Debug, Clone)]
 pub struct TileOptions {
-    /// Stored tile width/height in pixels (power of two, >= 16), including the
-    /// halo border. The unique logical core is `stored_side - border`.
+    /// Level-0 stored tile width/height in pixels (power of two, >= 16),
+    /// including the halo border. Level `k` uses `stored_side >> k`; its
+    /// unique logical core is `(stored_side >> k) - border`.
     pub stored_side: u32,
-    /// Total halo border in pixels across each axis.
+    /// Total halo border in pixels across each axis, constant across LOD levels.
     pub border: u8,
     /// Maximum allowed height error for QTQ quantization.
     pub accuracy: f32,
@@ -44,9 +45,10 @@ pub struct TileOptions {
     pub horizontal_scale: f32,
     /// Sea-level height in world units, stored in the metadata;
     pub height_offset: f32,
-    /// LOD levels to store, as exponents: level `k` is the map decimated by
-    /// `2^k`. Must be strictly increasing, start with 0 and not exceed
-    /// `MAX_LOD`. E.g. `[0, 2, 4]` stores factors 1, 4 and 16.
+    /// LOD levels to store, as exponents: level `k` is the map box-resampled
+    /// to the level's target grid. Must be strictly increasing, start with 0
+    /// and not exceed `MAX_LOD`; each `k` must keep `stored_side >> k >=
+    /// MIN_TILE_SIZE` and `stored_side >> k > border`.
     pub lod_levels: Vec<u8>,
 }
 
@@ -106,9 +108,10 @@ pub struct DecodedTile {
     pub lod: u8,
     pub tile_x: u32,
     pub tile_y: u32,
-    /// Stored tile side length in pixels (includes the halo border).
+    /// Stored tile side length in pixels (includes the halo border), already
+    /// halved for this tile's LOD.
     pub stored_side: u32,
-    /// Total halo border in pixels across each axis.
+    /// Total halo border in pixels across each axis (constant across LOD levels).
     pub border: u8,
     /// Valid column range within the level's logical grid (level pixels).
     pub valid_x: Range<u32>,
@@ -163,6 +166,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         if width == 0 || height == 0 {
             return Err(Error::BadWidth(0));
         }
+
         let logical = options.logical_size();
         let count_x = width.div_ceil(logical);
         let count_y = height.div_ceil(logical);
@@ -179,6 +183,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
             lod_mask,
         };
         metadata::validate(&metadata)?;
+
         let tile_count = metadata.tile_count();
         let total =
             u32::try_from(tile_count).map_err(|_| Error::BadMetadata("too many tiles".into()))?;
@@ -188,6 +193,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         writer
             .add_blob(&metadata::write_metadata(&metadata)?)
             .map_err(tape_err)?;
+
         Ok(Self {
             writer,
             options,
@@ -225,7 +231,10 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         if self.written >= self.total {
             return Err(Error::BadMetadata("too many tiles".into()));
         }
-        let stored_side = self.options.stored_side;
+        let (lod, _, _) = self
+            .next_tile()
+            .ok_or_else(|| Error::BadMetadata("too many tiles".into()))?;
+        let stored_side = self.options.stored_side >> lod;
         let expected = (stored_side as usize)
             .checked_mul(stored_side as usize)
             .and_then(|n| n.checked_mul(4))
@@ -242,7 +251,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
             .iter()
             .map(|c| f32::from_le_bytes(*c))
             .collect();
-        let record = encode_tile_floats(&floats, &self.options)?;
+        let record = encode_tile_floats(&floats, &self.options, stored_side)?;
         self.writer.add_blob(&record).map_err(tape_err)?;
         self.written += 1;
         Ok(())
@@ -293,7 +302,7 @@ pub fn decode_tile(
     let max_height = f32::from_le_bytes([record[10], record[11], record[12], record[13]]);
     validate_tile_flags(flags)?;
 
-    let width = metadata.stored_side;
+    let width = metadata.stored_side >> lod;
     let (min_body, max_body) = tile_body_bounds(width, flags)?;
     if data_size_before < min_body || data_size_before > max_body {
         return Err(Error::BadDataLength {
@@ -338,7 +347,7 @@ pub fn decode_tile(
         body
     };
 
-    let logical = metadata.logical_side();
+    let logical = width - metadata.border as u32;
     let x0 = (tile_x as u64) * (logical as u64);
     let y0 = (tile_y as u64) * (logical as u64);
     let x1 = ((tile_x as u64 + 1) * (logical as u64)).min(level.grid_width as u64);
@@ -433,8 +442,7 @@ fn validate_tile_flags(flags: u16) -> Result<()> {
     Ok(())
 }
 
-fn encode_tile_floats(floats: &[f32], options: &TileOptions) -> Result<Vec<u8>> {
-    let tile = options.stored_side;
+fn encode_tile_floats(floats: &[f32], options: &TileOptions, tile: u32) -> Result<Vec<u8>> {
     let mut min = f32::INFINITY;
     let mut max = f32::NEG_INFINITY;
     for &v in floats {
@@ -716,6 +724,11 @@ mod tests {
         ])
     }
 
+    fn level_float(data: &[u8], width: u32, x: u32, y: u32) -> f32 {
+        let idx = ((y * width + x) as usize) * 4;
+        f32::from_le_bytes([data[idx], data[idx + 1], data[idx + 2], data[idx + 3]])
+    }
+
     fn decode_all(blobs: &[Vec<u8>]) -> Vec<DecodedTile> {
         let metadata = read_metadata(&blobs[0]).unwrap();
         let mut out = Vec::with_capacity(metadata.tile_count());
@@ -885,7 +898,7 @@ mod tests {
         let bytes = write_metadata(&m).unwrap();
         assert_eq!(bytes.len(), 48);
         assert_eq!(&bytes[0..4], &[0x4D, 0x54, 0x49, 0x4C]);
-        assert_eq!(bytes[4], 2); // metadata version
+        assert_eq!(bytes[4], 3); // metadata version
         assert_eq!(bytes[30], 0); // row-major layout
         assert_eq!(bytes[31], 0); // border
         assert_eq!(&bytes[40..42], &0b101u16.to_le_bytes()); // lod_mask
@@ -904,7 +917,7 @@ mod tests {
             vertical_scale: 1.0,
             horizontal_scale: 2.0,
             height_offset: 0.0,
-            lod_mask: 0b10101,
+            lod_mask: 0b111,
         }
     }
 
@@ -944,6 +957,8 @@ mod tests {
                 LevelInfo {
                     lod: 0,
                     factor: 1,
+                    stored_side: 64,
+                    logical: 60,
                     grid_width: 250,
                     grid_height: 120,
                     count_x: 5,
@@ -951,35 +966,40 @@ mod tests {
                     first_blob: 1,
                 },
                 LevelInfo {
-                    lod: 2,
-                    factor: 4,
-                    grid_width: 63,
-                    grid_height: 30,
-                    count_x: 2,
-                    count_y: 1,
+                    lod: 1,
+                    factor: 2,
+                    stored_side: 32,
+                    logical: 28,
+                    grid_width: 140,
+                    grid_height: 56,
+                    count_x: 5,
+                    count_y: 2,
                     first_blob: 11,
                 },
                 LevelInfo {
-                    lod: 4,
-                    factor: 16,
-                    grid_width: 16,
-                    grid_height: 8,
-                    count_x: 1,
-                    count_y: 1,
-                    first_blob: 13,
+                    lod: 2,
+                    factor: 4,
+                    stored_side: 16,
+                    logical: 12,
+                    grid_width: 60,
+                    grid_height: 24,
+                    count_x: 5,
+                    count_y: 2,
+                    first_blob: 21,
                 },
             ]
         );
-        assert_eq!(m.tile_count(), 13);
-        assert_eq!(m.level(1), None);
+        assert_eq!(m.tile_count(), 30);
+        assert_eq!(m.level(1).map(|l| l.lod), Some(1));
         assert_eq!(m.level(16), None);
         assert_eq!(m.blob_index(0, 4, 1), Some(10));
-        assert_eq!(m.blob_index(2, 0, 0), Some(11));
-        assert_eq!(m.blob_index(2, 1, 0), Some(12));
-        assert_eq!(m.blob_index(2, 2, 0), None);
-        assert_eq!(m.blob_index(4, 0, 0), Some(13));
-        assert_eq!(m.blob_index(1, 0, 0), None);
-        assert_eq!(levels[2].sample_spacing(&m), 32.0);
+        assert_eq!(m.blob_index(1, 0, 0), Some(11));
+        assert_eq!(m.blob_index(1, 4, 1), Some(20));
+        assert_eq!(m.blob_index(2, 0, 0), Some(21));
+        assert_eq!(m.blob_index(2, 4, 1), Some(30));
+        assert_eq!(m.blob_index(2, 5, 0), None);
+        assert_eq!(m.blob_index(3, 0, 0), None);
+        assert!((levels[2].sample_spacing(&m) - 8.333_333).abs() < 1e-3);
     }
 
     #[test]
@@ -999,8 +1019,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn lod_levels_below_min_tile_rejected() {
+        use std::io::Cursor;
+
+        // Level 1 would need a stored tile of 8 px, below MIN_TILE_SIZE.
+        let opts = TileOptions {
+            stored_side: 16,
+            lod_levels: vec![0, 1],
+            ..Default::default()
+        };
+        assert!(TileWriter::new(Cursor::new(Vec::new()), 32, 32, opts).is_err());
+    }
+
+    #[test]
+    fn lod_levels_swallowed_by_border_rejected() {
+        // stored 64, border 16: level 2 -> stored 16 <= border 16, empty core.
+        let m = Metadata {
+            count_x: 1,
+            count_y: 1,
+            stored_side: 64,
+            border: 16,
+            grid_width: 48,
+            grid_height: 48,
+            vertical_scale: 1.0,
+            horizontal_scale: 1.0,
+            height_offset: 0.0,
+            lod_mask: 0b111,
+        };
+        assert!(write_metadata(&m).is_err());
+    }
+
     /// Encode every level of a logical grid by following `next_tile`, using
-    /// the public `decimate` / `extract_tile` helpers.
+    /// the public `resample` / `extract_tile` helpers.
     fn encode_lod_grid(data: &[u8], width: u32, height: u32, opts: &TileOptions) -> Vec<u8> {
         use std::io::Cursor;
 
@@ -1009,13 +1060,23 @@ mod tests {
         let mut current: Option<(u8, Vec<u8>, u32, u32)> = None;
         while let Some((lod, tx, ty)) = writer.next_tile() {
             if current.as_ref().is_none_or(|c| c.0 != lod) {
-                let (level, lw, lh) = crate::lod::decimate(data, width, height, lod).unwrap();
-                current = Some((lod, level, lw, lh));
+                let info = writer.metadata().level(lod).unwrap();
+                let level =
+                    crate::lod::resample(data, width, height, info.grid_width, info.grid_height)
+                        .unwrap();
+                current = Some((lod, level, info.grid_width, info.grid_height));
             }
             let (_, level, lw, lh) = current.as_ref().unwrap();
-            let tile =
-                crate::lod::extract_tile(level, *lw, *lh, tx, ty, opts.stored_side, opts.border)
-                    .unwrap();
+            let tile = crate::lod::extract_tile(
+                level,
+                *lw,
+                *lh,
+                tx,
+                ty,
+                opts.stored_side >> lod,
+                opts.border,
+            )
+            .unwrap();
             writer.add_tile(&tile).unwrap();
         }
         writer.finish().unwrap().into_inner()
@@ -1024,7 +1085,7 @@ mod tests {
     fn check_lod_roundtrip(opts: &TileOptions, tolerance: f32) {
         use std::io::Cursor;
 
-        let (w, h) = (50u32, 30u32);
+        let (w, h) = (300u32, 200u32);
         let data = make_grid(w, h);
         let tape = encode_lod_grid(&data, w, h, opts);
         let mut reader = TileReader::open(Cursor::new(tape), true).unwrap();
@@ -1032,22 +1093,24 @@ mod tests {
         let lods: Vec<u8> = meta.levels().map(|l| l.lod).collect();
         assert_eq!(lods, opts.lod_levels);
 
-        let logical = meta.logical_side() as i64;
         let left = (meta.border / 2) as i64;
         for level in meta.levels() {
+            // Expected level grid: box-resampled from level 0.
+            let expected_level =
+                crate::lod::resample(&data, w, h, level.grid_width, level.grid_height).unwrap();
+            let logical = level.logical as i64;
             for ty in 0..level.count_y {
                 for tx in 0..level.count_x {
                     let tile = reader.read_tile(level.lod, tx, ty).unwrap();
                     assert_eq!((tile.lod, tile.tile_x, tile.tile_y), (level.lod, tx, ty));
-                    let x0 = tx * logical as u32;
-                    let y0 = ty * logical as u32;
-                    assert_eq!(
-                        tile.valid_x,
-                        x0..(x0 + logical as u32).min(level.grid_width)
-                    );
+                    assert_eq!(tile.stored_side, level.stored_side);
+                    assert_eq!(tile.logical_side(), level.logical);
+                    let x0 = tx * level.logical;
+                    let y0 = ty * level.logical;
+                    assert_eq!(tile.valid_x, x0..(x0 + level.logical).min(level.grid_width));
                     assert_eq!(
                         tile.valid_y,
-                        y0..(y0 + logical as u32).min(level.grid_height)
+                        y0..(y0 + level.logical).min(level.grid_height)
                     );
                     for sy in 0..tile.stored_side {
                         for sx in 0..tile.stored_side {
@@ -1056,18 +1119,28 @@ mod tests {
                             let got = local_float(&tile, sx, sy);
                             if gx >= 0
                                 && gy >= 0
-                                && gx < level.grid_width as i64
-                                && gy < level.grid_height as i64
+                                && (gx as u32) < level.grid_width
+                                && (gy as u32) < level.grid_height
                             {
-                                // Decimation: level sample == L0 sample on the 2^k lattice.
-                                let l0x = gx as u32 * level.factor;
-                                let l0y = gy as u32 * level.factor;
-                                let expected = (l0x + l0y) as f32 * 0.1;
-                                assert!(
-                                    (got - expected).abs() <= tolerance,
-                                    "lod {} tile ({tx},{ty}) local ({sx},{sy}): got {got}, expected {expected}",
-                                    level.lod
+                                let expected = level_float(
+                                    &expected_level,
+                                    level.grid_width,
+                                    gx as u32,
+                                    gy as u32,
                                 );
+                                if expected.is_nan() {
+                                    assert!(
+                                        got.is_nan(),
+                                        "lod {} tile ({tx},{ty}) local ({sx},{sy}) should be a hole",
+                                        level.lod
+                                    );
+                                } else {
+                                    assert!(
+                                        (got - expected).abs() <= tolerance,
+                                        "lod {} tile ({tx},{ty}) local ({sx},{sy}): got {got}, expected {expected}",
+                                        level.lod
+                                    );
+                                }
                             } else {
                                 assert!(got.is_nan(), "outside the level grid must be NaN");
                             }
@@ -1086,10 +1159,10 @@ mod tests {
     fn lod_raw_roundtrip() {
         check_lod_roundtrip(
             &TileOptions {
-                stored_side: 16,
+                stored_side: 64,
                 compress_qtq: false,
                 file_compress: FileCompress::None,
-                lod_levels: vec![0, 1, 3],
+                lod_levels: vec![0, 1, 2],
                 ..Default::default()
             },
             0.0,
@@ -1100,11 +1173,11 @@ mod tests {
     fn lod_raw_bordered_roundtrip() {
         check_lod_roundtrip(
             &TileOptions {
-                stored_side: 16,
+                stored_side: 64,
                 border: 4,
                 compress_qtq: false,
                 file_compress: FileCompress::None,
-                lod_levels: vec![0, 2, 5],
+                lod_levels: vec![0, 1, 2],
                 ..Default::default()
             },
             0.0,
@@ -1115,12 +1188,12 @@ mod tests {
     fn lod_qtq_zstd_bordered_roundtrip() {
         check_lod_roundtrip(
             &TileOptions {
-                stored_side: 16,
+                stored_side: 64,
                 border: 2,
                 compress_qtq: true,
                 file_compress: FileCompress::Zstd,
                 accuracy: 0.05,
-                lod_levels: vec![0, 1, 2, 3, 4],
+                lod_levels: vec![0, 1, 2],
                 ..Default::default()
             },
             0.1,
@@ -1131,11 +1204,11 @@ mod tests {
     fn lod_raw_odd_border_roundtrip() {
         check_lod_roundtrip(
             &TileOptions {
-                stored_side: 16,
+                stored_side: 64,
                 border: 3,
                 compress_qtq: false,
                 file_compress: FileCompress::None,
-                lod_levels: vec![0, 2, 5],
+                lod_levels: vec![0, 1, 2],
                 ..Default::default()
             },
             0.0,
@@ -1146,12 +1219,12 @@ mod tests {
     fn lod_qtq_zstd_odd_border_roundtrip() {
         check_lod_roundtrip(
             &TileOptions {
-                stored_side: 16,
+                stored_side: 64,
                 border: 5,
                 compress_qtq: true,
                 file_compress: FileCompress::Zstd,
                 accuracy: 0.05,
-                lod_levels: vec![0, 1, 2, 3, 4],
+                lod_levels: vec![0, 1, 2],
                 ..Default::default()
             },
             0.1,
@@ -1163,31 +1236,46 @@ mod tests {
         use std::io::Cursor;
 
         let opts = TileOptions {
-            stored_side: 16,
+            stored_side: 32,
             compress_qtq: false,
             file_compress: FileCompress::None,
             lod_levels: vec![0, 1],
             ..Default::default()
         };
-        let tile = vec![0u8; 16 * 16 * 4];
-        // 32x32 -> L0 2x2 tiles + L1 1x1 tile = 5 tiles.
-        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 32, 32, opts.clone()).unwrap();
-        assert_eq!(writer.metadata().tile_count(), 5);
+        // 64x64 -> L0 (32px) 2x2 tiles + L1 (16px) 2x2 tiles = 8 tiles.
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 64, 64, opts.clone()).unwrap();
+        assert_eq!(writer.metadata().tile_count(), 8);
         let mut order = Vec::new();
-        while let Some(next) = writer.next_tile() {
-            order.push(next);
-            writer.add_tile(&tile).unwrap();
+        while let Some((lod, tx, ty)) = writer.next_tile() {
+            order.push((lod, tx, ty));
+            let side = opts.stored_side >> lod;
+            writer
+                .add_tile(&vec![0u8; (side * side * 4) as usize])
+                .unwrap();
         }
         assert_eq!(
             order,
-            vec![(0, 0, 0), (0, 1, 0), (0, 0, 1), (0, 1, 1), (1, 0, 0)]
+            vec![
+                (0, 0, 0),
+                (0, 1, 0),
+                (0, 0, 1),
+                (0, 1, 1),
+                (1, 0, 0),
+                (1, 1, 0),
+                (1, 0, 1),
+                (1, 1, 1),
+            ]
         );
-        assert!(writer.add_tile(&tile).is_err());
+        assert!(writer.add_tile(&vec![0u8; 32 * 32 * 4]).is_err());
         assert!(writer.finish().is_ok());
 
-        let mut short = TileWriter::new(Cursor::new(Vec::new()), 32, 32, opts).unwrap();
-        for _ in 0..4 {
-            short.add_tile(&tile).unwrap();
+        let mut short = TileWriter::new(Cursor::new(Vec::new()), 64, 64, opts).unwrap();
+        for _ in 0..7 {
+            let (lod, _, _) = short.next_tile().unwrap();
+            let side = short.options.stored_side >> lod;
+            short
+                .add_tile(&vec![0u8; (side * side * 4) as usize])
+                .unwrap();
         }
         assert!(short.finish().is_err());
     }
