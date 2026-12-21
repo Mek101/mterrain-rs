@@ -9,7 +9,7 @@
 use std::io::{Read, Seek};
 use std::ops::Range;
 
-use blob_tape::ReadAt;
+use blob_table::ReadAt;
 
 use crate::compress;
 use crate::flatten;
@@ -131,22 +131,22 @@ impl DecodedTile {
     }
 }
 
-/// A blob-tape reader that fetches only the requested tile payloads.
+/// A blob-table reader that fetches only the requested tile payloads.
 #[derive(Debug)]
 pub struct TileReader<R> {
-    reader: blob_tape::Reader<R>,
+    reader: blob_table::Reader<R>,
     metadata: Metadata,
     /// Whether `read_tile` / `read_tile_at` verify each tile payload's
-    /// blob-tape CRC32C. Metadata (blob 0) is always verified.
+    /// blob-table CRC32C. Metadata (blob 0) is always verified.
     verify: bool,
 }
 
 /// Streaming tiled writer. Feed full tiles level by level (increasing `lod`),
 /// row-major within each level, and finalize with `finish`; `next_tile`
-/// reports which tile is expected next. The blob-tape container is an
+/// reports which tile is expected next. The blob-table container is an
 /// implementation detail.
 pub struct TileWriter<W: std::io::Write + Seek> {
-    writer: blob_tape::Writer<W>,
+    writer: blob_table::Writer<W>,
     options: TileOptions,
     metadata: Metadata,
     written: u32,
@@ -157,7 +157,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
     /// Applies the global 2^n+1 trailing-edge normalization to `width` /
     /// `height`, writes the metadata blob, and returns a writer that must be
     /// fed exactly `metadata().tile_count()` full tiles: every tile of each
-    /// level in `options.lod_levels`, in tape order.
+    /// level in `options.lod_levels`, in table order.
     pub fn new(dst: W, width: u32, height: u32, options: TileOptions) -> Result<Self> {
         validate_options(&options)?;
         let lod_mask = options.lod_mask()?;
@@ -188,11 +188,11 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         let total =
             u32::try_from(tile_count).map_err(|_| Error::BadMetadata("too many tiles".into()))?;
         let record_count = u32::try_from(1usize + tile_count)
-            .map_err(|_| Error::BadMetadata("too many tape records".into()))?;
-        let mut writer = blob_tape::Writer::new(dst, record_count).map_err(tape_err)?;
+            .map_err(|_| Error::BadMetadata("too many table records".into()))?;
+        let mut writer = blob_table::Writer::new(dst, record_count).map_err(table_err)?;
         writer
             .add_blob(&metadata::write_metadata(&metadata)?)
-            .map_err(tape_err)?;
+            .map_err(table_err)?;
 
         Ok(Self {
             writer,
@@ -252,12 +252,12 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
             .map(|c| f32::from_le_bytes(*c))
             .collect();
         let record = encode_tile_floats(&floats, &self.options, stored_side)?;
-        self.writer.add_blob(&record).map_err(tape_err)?;
+        self.writer.add_blob(&record).map_err(table_err)?;
         self.written += 1;
         Ok(())
     }
 
-    /// Finalize the tape index and return the sink.
+    /// Finalize the table index and return the sink.
     pub fn finish(self) -> Result<W> {
         if self.written != self.total {
             return Err(Error::BadMetadata(format!(
@@ -265,7 +265,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
                 self.total, self.written
             )));
         }
-        self.writer.finish().map_err(tape_err)
+        self.writer.finish().map_err(table_err)
     }
 }
 
@@ -602,29 +602,29 @@ fn max_tile_record_size() -> usize {
 }
 
 impl<R: Read + Seek> TileReader<R> {
-    /// Open a tape and read only its metadata blob. Tile payloads remain unread.
+    /// Open a table and read only its metadata blob. Tile payloads remain unread.
     ///
     /// Blob 0 (metadata) is always verified. When `verify` is false, tile
     /// payload checksums are skipped; tile records carry no checksum of their
     /// own, so corruption of tile payloads goes undetected in that mode.
     pub fn open(src: R, verify: bool) -> Result<Self> {
-        let mut reader = blob_tape::Reader::open(src).map_err(tape_err)?;
+        let mut reader = blob_table::Reader::open(src).map_err(table_err)?;
         let metadata_len = reader
             .records()
             .first()
             .map(|r| r.length as usize)
-            .ok_or_else(|| Error::BadMetadata("empty tape".into()))?;
+            .ok_or_else(|| Error::BadMetadata("empty table".into()))?;
         if metadata_len != METADATA_SIZE {
             return Err(Error::BadMetadata(format!(
                 "metadata blob length {metadata_len}, expected {METADATA_SIZE}"
             )));
         }
-        let metadata_bytes = reader.read_blob(0, true).map_err(tape_err)?;
+        let metadata_bytes = reader.read_blob(0, true).map_err(table_err)?;
         let metadata = metadata::read_metadata(&metadata_bytes)?;
         let expected = 1 + metadata.tile_count();
         if reader.len() != expected {
             return Err(Error::BadMetadata(format!(
-                "expected {expected} tape records, got {}",
+                "expected {expected} table records, got {}",
                 reader.len()
             )));
         }
@@ -647,7 +647,7 @@ impl<R: Read + Seek> TileReader<R> {
         let blob = self
             .reader
             .open_blob(index, self.verify)
-            .map_err(tape_err)?;
+            .map_err(table_err)?;
         let record = read_blob_stream(blob, max_tile_record_size())?;
         decode_tile(&record, &self.metadata, lod, tile_x, tile_y)
     }
@@ -660,22 +660,22 @@ impl<R: ReadAt> TileReader<R> {
         let blob = self
             .reader
             .open_blob_at(index, self.verify)
-            .map_err(tape_err)?;
+            .map_err(table_err)?;
         let record = read_blob_stream(blob, max_tile_record_size())?;
         decode_tile(&record, &self.metadata, lod, tile_x, tile_y)
     }
 }
 
-fn tape_err(e: blob_tape::Error) -> Error {
-    Error::Tape(e.to_string())
+fn table_err(e: blob_table::Error) -> Error {
+    Error::Table(e.to_string())
 }
 
-/// Drain a blob stream up to `max` bytes, mapping wrapped blob-tape errors
+/// Drain a blob stream up to `max` bytes, mapping wrapped blob-table errors
 /// back to the crate error. Rejects streams that exceed the limit.
 fn read_blob_stream(blob: impl Read, max: usize) -> Result<Vec<u8>> {
     let mut limited = blob.take((max as u64).saturating_add(1));
     let mut out = Vec::new();
-    limited.read_to_end(&mut out).map_err(tape_io_err)?;
+    limited.read_to_end(&mut out).map_err(table_io_err)?;
     if out.len() > max {
         return Err(Error::BadMetadata(format!("blob exceeds {max} bytes")));
     }
@@ -683,19 +683,19 @@ fn read_blob_stream(blob: impl Read, max: usize) -> Result<Vec<u8>> {
 }
 
 /// Map an `io::Error` from a blob stream back to a crate error, preserving a
-/// wrapped `blob_tape::Error` such as a payload checksum mismatch.
-fn tape_io_err(e: std::io::Error) -> Error {
+/// wrapped `blob_table::Error` such as a payload checksum mismatch.
+fn table_io_err(e: std::io::Error) -> Error {
     if e.get_ref()
-        .is_some_and(|inner| inner.is::<blob_tape::Error>())
+        .is_some_and(|inner| inner.is::<blob_table::Error>())
     {
-        tape_err(
+        table_err(
             *e.into_inner()
                 .unwrap()
-                .downcast::<blob_tape::Error>()
+                .downcast::<blob_table::Error>()
                 .unwrap(),
         )
     } else {
-        tape_err(e.into())
+        table_err(e.into())
     }
 }
 
@@ -741,7 +741,7 @@ mod tests {
         out
     }
 
-    /// Encode a logical grid into tape bytes by feeding `TileWriter` full,
+    /// Encode a logical grid into table bytes by feeding `TileWriter` full,
     /// NaN-padded tiles in row-major order.
     fn encode_grid(data: &[u8], width: u32, height: u32, opts: &TileOptions) -> Vec<u8> {
         use std::io::Cursor;
@@ -777,7 +777,7 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
-    /// Encode a logical grid with a halo into tape bytes. Each stored tile is
+    /// Encode a logical grid with a halo into table bytes. Each stored tile is
     /// `stored_side` pixels; its logical core is `stored_side - border`, split
     /// `border / 2` halo pixels on the left/top and the rest on the right/bottom.
     /// Any stored pixel mapping outside the map is NaN.
@@ -817,10 +817,10 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
-    fn tape_blobs(tape: &[u8]) -> Vec<Vec<u8>> {
+    fn table_blobs(table: &[u8]) -> Vec<Vec<u8>> {
         use std::io::Cursor;
 
-        let mut reader = blob_tape::Reader::open(Cursor::new(tape.to_vec())).unwrap();
+        let mut reader = blob_table::Reader::open(Cursor::new(table.to_vec())).unwrap();
         let mut blobs = Vec::with_capacity(reader.len());
         for i in 0..reader.len() {
             blobs.push(reader.read_blob(i, true).unwrap());
@@ -832,10 +832,10 @@ mod tests {
     fn tile_reader_rejects_non_48_byte_metadata() {
         use std::io::Cursor;
 
-        let mut writer = blob_tape::Writer::new(Cursor::new(Vec::new()), 1).unwrap();
+        let mut writer = blob_table::Writer::new(Cursor::new(Vec::new()), 1).unwrap();
         writer.add_blob(&[0u8; 49]).unwrap();
-        let tape = writer.finish().unwrap().into_inner();
-        assert!(TileReader::open(Cursor::new(tape), true).is_err());
+        let table = writer.finish().unwrap().into_inner();
+        assert!(TileReader::open(Cursor::new(table), true).is_err());
     }
 
     #[test]
@@ -1092,8 +1092,8 @@ mod tests {
 
         let (w, h) = (300u32, 200u32);
         let data = make_grid(w, h);
-        let tape = encode_lod_grid(&data, w, h, opts);
-        let mut reader = TileReader::open(Cursor::new(tape), true).unwrap();
+        let table = encode_lod_grid(&data, w, h, opts);
+        let mut reader = TileReader::open(Cursor::new(table), true).unwrap();
         let meta = *reader.metadata();
         let lods: Vec<u8> = meta.levels().map(|l| l.lod).collect();
         assert_eq!(lods, opts.lod_levels);
@@ -1317,7 +1317,7 @@ mod tests {
             file_compress: FileCompress::None,
             ..Default::default()
         };
-        let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
+        let blobs = table_blobs(&encode_grid(&data, w, h, &opts));
         let meta = read_metadata(&blobs[0]).unwrap();
         assert_eq!((meta.count_x, meta.count_y), (4, 2));
         let tiles = decode_all(&blobs);
@@ -1357,7 +1357,7 @@ mod tests {
             height_offset: 0.0,
             lod_levels: vec![0],
         };
-        let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
+        let blobs = table_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
         for tile in &tiles {
             let x0 = tile.tile_x * tile.stored_side;
@@ -1391,7 +1391,7 @@ mod tests {
             file_compress: FileCompress::Zstd,
             ..Default::default()
         };
-        let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
+        let blobs = table_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
         for tile in &tiles {
             let x0 = tile.tile_x * tile.stored_side;
@@ -1424,7 +1424,7 @@ mod tests {
             file_compress: FileCompress::None,
             ..Default::default()
         };
-        let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
+        let blobs = table_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
         assert_eq!(tiles.len(), 1);
         assert!(tiles[0].min_height.is_nan());
@@ -1487,7 +1487,7 @@ mod tests {
     }
 
     #[test]
-    fn tape_roundtrip() {
+    fn table_roundtrip() {
         use std::io::Cursor;
 
         let (w, h) = (40u32, 24u32);
@@ -1498,8 +1498,8 @@ mod tests {
             file_compress: FileCompress::Zstd,
             ..Default::default()
         };
-        let tape = encode_grid(&data, w, h, &opts);
-        let mut reader = TileReader::open(Cursor::new(tape), true).unwrap();
+        let table = encode_grid(&data, w, h, &opts);
+        let mut reader = TileReader::open(Cursor::new(table), true).unwrap();
         assert_eq!(
             (reader.metadata().count_x, reader.metadata().count_y),
             (3, 2)
@@ -1537,7 +1537,7 @@ mod tests {
             file_compress: FileCompress::None,
             ..Default::default()
         };
-        let blobs = tape_blobs(&encode_grid(&data, 16, 16, &opts));
+        let blobs = table_blobs(&encode_grid(&data, 16, 16, &opts));
         let record = &blobs[1];
         assert_eq!(record.len(), TILE_HEADER_SIZE + 16 * 16 * 4);
         assert_eq!(&record[0..2], &0u16.to_le_bytes());
@@ -1566,7 +1566,7 @@ mod tests {
             height_offset: 0.0,
             lod_levels: vec![0],
         };
-        let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
+        let blobs = table_blobs(&encode_grid(&data, w, h, &opts));
         let flags = u16::from_le_bytes([blobs[1][0], blobs[1][1]]);
         assert_ne!(flags & FLAG_FLATTEN_OLS, 0);
         let tiles = decode_all(&blobs);
@@ -1596,7 +1596,7 @@ mod tests {
             height_offset: 0.0,
             lod_levels: vec![0],
         };
-        let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
+        let blobs = table_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
         assert_eq!(tiles.len(), 4);
         assert!(local_float(&tiles[0], 0, 0).is_nan());
@@ -1626,7 +1626,7 @@ mod tests {
             height_offset: 0.0,
             lod_levels: vec![0],
         };
-        let blobs = tape_blobs(&encode_grid(&data, 16, 16, &opts));
+        let blobs = table_blobs(&encode_grid(&data, 16, 16, &opts));
         let mut record = blobs[1].clone();
         let flags = u16::from_le_bytes([record[0], record[1]]);
         assert_ne!(flags & FLAG_FLATTEN_OLS, 0);
@@ -1648,7 +1648,7 @@ mod tests {
             file_compress: FileCompress::None,
             ..Default::default()
         };
-        let blobs = tape_blobs(&encode_grid(&data, 16, 16, &opts));
+        let blobs = table_blobs(&encode_grid(&data, 16, 16, &opts));
         let mut record = blobs[1].clone();
         record.push(0xAA);
         let new_size = (record.len() - TILE_HEADER_SIZE) as u32;
@@ -1666,7 +1666,7 @@ mod tests {
             file_compress: FileCompress::Zstd,
             ..Default::default()
         };
-        let blobs = tape_blobs(&encode_grid(&data, 16, 16, &opts));
+        let blobs = table_blobs(&encode_grid(&data, 16, 16, &opts));
         let mut record = blobs[1].clone();
         record.push(0xAA);
         let metadata = read_metadata(&blobs[0]).unwrap();
@@ -1683,7 +1683,7 @@ mod tests {
             file_compress: FileCompress::Zstd,
             ..Default::default()
         };
-        let blobs = tape_blobs(&encode_grid(&data, 16, 16, &opts));
+        let blobs = table_blobs(&encode_grid(&data, 16, 16, &opts));
         let mut record = blobs[1].clone();
         record[2..6].copy_from_slice(&u32::MAX.to_le_bytes());
         let metadata = read_metadata(&blobs[0]).unwrap();
@@ -1725,8 +1725,8 @@ mod tests {
             file_compress: FileCompress::Zstd,
             ..Default::default()
         };
-        let tape = encode_grid(&data, w, h, &opts);
-        let mut reader = TileReader::open(Cursor::new(tape), true).unwrap();
+        let table = encode_grid(&data, w, h, &opts);
+        let mut reader = TileReader::open(Cursor::new(table), true).unwrap();
         assert_eq!(reader.metadata().count_x, 3);
         let tile = reader.read_tile(0, 2, 1).unwrap();
         assert_eq!((tile.tile_x, tile.tile_y), (2, 1));
@@ -1750,10 +1750,10 @@ mod tests {
         let mut bytes = encode_grid(&data, w, h, &opts);
 
         // Corrupt one byte of the tile body (past the 14-byte clear header). A
-        // raw body decodes fine, so only the blob-tape CRC32C distinguishes a
+        // raw body decodes fine, so only the blob-table CRC32C distinguishes a
         // corrupted payload.
         let payload_offset = {
-            let probe = blob_tape::Reader::open(Cursor::new(bytes.clone())).unwrap();
+            let probe = blob_table::Reader::open(Cursor::new(bytes.clone())).unwrap();
             probe.records()[1].offset as usize
         };
         bytes[payload_offset + TILE_HEADER_SIZE] ^= 0xFF;
@@ -1792,9 +1792,9 @@ mod tests {
             tile_data[dst..dst + 16 * 4].copy_from_slice(&data[src..src + 16 * 4]);
         }
         writer.add_tile(&tile_data).unwrap();
-        let tape = writer.finish().unwrap().into_inner();
+        let table = writer.finish().unwrap().into_inner();
 
-        let blobs = tape_blobs(&tape);
+        let blobs = table_blobs(&table);
         let metadata = read_metadata(&blobs[0]).unwrap();
         assert_eq!((metadata.grid_width, metadata.grid_height), (16, 16));
         assert_eq!((metadata.count_x, metadata.count_y), (1, 1));
@@ -1852,7 +1852,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(opts.logical_size(), 12);
-        let blobs = tape_blobs(&encode_bordered_grid(&data, w, h, &opts));
+        let blobs = table_blobs(&encode_bordered_grid(&data, w, h, &opts));
         let meta = read_metadata(&blobs[0]).unwrap();
         assert_eq!(meta.stored_side, 16);
         assert_eq!(meta.border, 4);
@@ -1904,7 +1904,7 @@ mod tests {
             height_offset: 0.0,
             lod_levels: vec![0],
         };
-        let blobs = tape_blobs(&encode_bordered_grid(&data, w, h, &opts));
+        let blobs = table_blobs(&encode_bordered_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
         assert_eq!(tiles.len(), 4);
         for tile in &tiles {
