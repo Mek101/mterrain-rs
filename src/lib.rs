@@ -23,7 +23,7 @@ mod tiles;
 pub use decode::{DecodedImage, decode};
 pub use encode::{EncodeOptions, encode, encode_heightmap};
 pub use format::{Compress, FileCompress, Format, MAX_LOD, MAX_TILE_SIZE, MIN_TILE_SIZE};
-pub use lod::{extract_tile, pad, resample};
+pub use lod::{extract_tile, pad, resample, resample_tile};
 pub use metadata::{LevelInfo, Metadata, read_metadata, write_metadata};
 pub use tiles::{DecodedTile, TileOptions, TileReader, TileWriter, decode_tile};
 

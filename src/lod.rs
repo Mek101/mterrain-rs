@@ -137,6 +137,99 @@ pub fn pad(
     Ok(out)
 }
 
+/// Resample a single stored tile directly from the original (unpadded) level-0
+/// grid, without materializing the padded map or the whole level-`k` grid.
+///
+/// This is equivalent to `extract_tile(resample(pad(level0), …), tx, ty,
+/// stored_side0 >> lod, border)` and is intended for memory-bounded or
+/// streaming consumers with very large terrains. The halo around the tile's
+/// logical core is resampled at the same spacing; source samples outside
+/// `[0, level0_width) x [0, level0_height)` are treated as NaN holes.
+pub fn resample_tile(
+    data: &[u8],
+    level0_width: u32,
+    level0_height: u32,
+    tx: u32,
+    ty: u32,
+    stored_side0: u32,
+    border: u8,
+    lod: u8,
+) -> Result<Vec<u8>> {
+    if stored_side0 == 0 || border as u32 >= stored_side0 {
+        return Err(Error::BadMetadata(format!(
+            "border {border} must be smaller than stored size {stored_side0}"
+        )));
+    }
+    if level0_width == 0 || level0_height == 0 {
+        return Err(Error::BadWidth(0));
+    }
+    let expected = expected_len(level0_width, level0_height)?;
+    if data.len() != expected {
+        return Err(Error::BadDataLength {
+            expected,
+            got: data.len(),
+        });
+    }
+    let stored = stored_side0 >> lod;
+    if stored == 0 || border as u32 >= stored {
+        return Err(Error::BadMetadata(format!(
+            "lod {lod} leaves an empty tile (stored {stored} px, border {border})"
+        )));
+    }
+
+    let logical0 = (stored_side0 - border as u32) as f64;
+    let logical_k = (stored - border as u32) as f64;
+    let s = logical0 / logical_k; // level-0 samples per level-k sample
+    let left = (border / 2) as f64;
+    let src_x0 = tx as f64 * logical0 - left * s;
+    let src_y0 = ty as f64 * logical0 - left * s;
+    let side = stored as usize;
+    let mut out = Vec::with_capacity(expected_len(stored, stored)?);
+    let nan = f32::NAN;
+    for sy in 0..side {
+        let gy0 = src_y0 + sy as f64 * s;
+        let gy1 = src_y0 + (sy + 1) as f64 * s;
+        for sx in 0..side {
+            let gx0 = src_x0 + sx as f64 * s;
+            let gx1 = src_x0 + (sx + 1) as f64 * s;
+            let mut sum = 0.0f64;
+            let mut weight = 0.0f64;
+            let x0 = gx0.floor() as i64;
+            let x1 = (gx1.ceil() as i64).min(level0_width as i64);
+            let y0 = gy0.floor() as i64;
+            let y1 = (gy1.ceil() as i64).min(level0_height as i64);
+            for yy in y0.max(0)..y1 {
+                let wy = (gy1.min((yy + 1) as f64) - gy0.max(yy as f64)).max(0.0);
+                for xx in x0.max(0)..x1 {
+                    let wx = (gx1.min((xx + 1) as f64) - gx0.max(xx as f64)).max(0.0);
+                    if wx <= 0.0 || wy <= 0.0 {
+                        continue;
+                    }
+                    let idx = ((yy as usize) * (level0_width as usize) + xx as usize) * 4;
+                    let v = f32::from_le_bytes([
+                        data[idx],
+                        data[idx + 1],
+                        data[idx + 2],
+                        data[idx + 3],
+                    ]);
+                    if !v.is_nan() {
+                        let w = wx * wy;
+                        sum += v as f64 * w;
+                        weight += w;
+                    }
+                }
+            }
+            let value = if weight > 0.0 {
+                (sum / weight) as f32
+            } else {
+                nan
+            };
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
 /// Cut stored tile `(tx, ty)` out of a level grid, ready for
 /// `TileWriter::add_tile`.
 ///
@@ -321,6 +414,45 @@ mod tests {
                         assert!(
                             (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-3,
                             "lod {lod} tile {tx} local ({x},{y}): got {a}, expected {b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resample_tile_matches_global_path() {
+        let (w, h) = (100u32, 80u32);
+        let data = grid(w, h);
+        let stored0 = 64u32;
+        let border = 4u8;
+        let logical0 = stored0 - border as u32; // 60
+        let count_x = w.div_ceil(logical0);
+        let count_y = h.div_ceil(logical0);
+        let pad_w = count_x * logical0;
+        let pad_h = count_y * logical0;
+        let padded = pad(&data, w, h, pad_w, pad_h).unwrap();
+
+        for lod in 0..=2u8 {
+            let stored = stored0 >> lod;
+            let logical = stored - border as u32;
+            let gw = count_x * logical;
+            let gh = count_y * logical;
+            let level = resample(&padded, pad_w, pad_h, gw, gh).unwrap();
+            for ty in 0..count_y {
+                for tx in 0..count_x {
+                    let from_global = extract_tile(&level, gw, gh, tx, ty, stored, border).unwrap();
+                    let from_tile =
+                        resample_tile(&data, w, h, tx, ty, stored0, border, lod).unwrap();
+                    assert_eq!(from_global.len(), from_tile.len());
+                    for i in (0..from_global.len()).step_by(4) {
+                        let a = f32::from_le_bytes(from_global[i..i + 4].try_into().unwrap());
+                        let b = f32::from_le_bytes(from_tile[i..i + 4].try_into().unwrap());
+                        assert!(
+                            (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-3,
+                            "lod {lod} tile ({tx},{ty}) pixel {}: got {a}, expected {b}",
+                            i / 4
                         );
                     }
                 }
