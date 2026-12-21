@@ -54,8 +54,8 @@ pub enum Error {
     NonFiniteHeight(String),
     #[error("invalid tile metadata: {0}")]
     BadMetadata(String),
-    #[error("blob-tape error: {0}")]
-    Tape(String),
+    #[error("blob-table error: {0}")]
+    Table(String),
     #[error("compression error: {0}")]
     Compression(String),
     #[error("image codec error: {0}")]

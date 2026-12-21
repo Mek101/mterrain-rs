@@ -1,4 +1,4 @@
-//! Tiled-storage metadata blob (blob 0 of a blob-tape).
+//! Tiled-storage metadata blob (blob 0 of a blob-table).
 
 use crate::format::{
     MAX_LOD, MAX_TILE_SIZE, METADATA_MAGIC, METADATA_SIZE, METADATA_VERSION, MIN_TILE_SIZE,
@@ -7,7 +7,7 @@ use crate::format::{
 use crate::header::{read_f32, read_u16, read_u32, write_f32, write_u16, write_u32};
 use crate::{Error, Result};
 
-/// Shared metadata stored in blob 0 of a tiled blob-tape.
+/// Shared metadata stored in blob 0 of a tiled blob-table.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Metadata {
     /// Tile columns at level 0.
@@ -91,7 +91,7 @@ impl Metadata {
         self.stored_side.saturating_sub(self.border as u32)
     }
 
-    /// Stored levels in tape order (increasing `lod`).
+    /// Stored levels in table order (increasing `lod`).
     pub fn levels(self) -> impl Iterator<Item = LevelInfo> {
         let mut first_blob = 1usize;
         (0..=MAX_LOD)
@@ -134,7 +134,7 @@ impl Metadata {
         }
     }
 
-    /// Blob index (0-based) of tile `(tx, ty)` of level `lod` in the tape.
+    /// Blob index (0-based) of tile `(tx, ty)` of level `lod` in the table.
     pub fn blob_index(self, lod: u8, tx: u32, ty: u32) -> Option<usize> {
         let level = self.level(lod)?;
         if tx >= level.count_x || ty >= level.count_y {
@@ -287,7 +287,7 @@ pub(crate) fn validate(metadata: &Metadata) -> Result<()> {
             }
         }
     }
-    // Total tiles over all levels; `1 + total` records must fit a tape (u32).
+    // Total tiles over all levels; `1 + total` records must fit a table (u32).
     let mut total = 0u64;
     for level in metadata.levels() {
         let count = (level.count_x as u64) * (level.count_y as u64);
@@ -296,7 +296,7 @@ pub(crate) fn validate(metadata: &Metadata) -> Result<()> {
             .ok_or_else(|| Error::BadMetadata("tile count overflow".into()))?;
     }
     if total >= u32::MAX as u64 {
-        return Err(Error::BadMetadata("too many tiles for a tape".into()));
+        return Err(Error::BadMetadata("too many tiles for a table".into()));
     }
     usize::try_from(total).map_err(|_| Error::BadMetadata("tile count overflow".into()))?;
     Ok(())

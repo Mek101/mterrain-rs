@@ -131,7 +131,7 @@ impl FileCompress {
 }
 
 // ---------------------------------------------------------------------------
-// Tiled storage (blob-tape container)
+// Tiled storage (blob-table container)
 // ---------------------------------------------------------------------------
 
 /// Magic for the tiled metadata blob ("MTIL" interpreted little-endian).

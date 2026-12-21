@@ -1,6 +1,6 @@
-//! Helpers for producing the per-level tiles of a LOD tape.
+//! Helpers for producing the per-level tiles of a LOD table.
 //!
-//! Level `k` of a tiled tape is a box-filter resample of the level-0 map to
+//! Level `k` of a tiled table is a box-filter resample of the level-0 map to
 //! the level's target grid size (`count_x * logical_k` per axis), so the tile
 //! count stays constant across levels. Level 0 is first padded (NaN, right and
 //! bottom) to `count * logical0`, so a uniform resample keeps every tile's
@@ -26,7 +26,7 @@ fn expected_len(width: u32, height: u32) -> Result<usize> {
 /// sample under it; NaN holes are skipped, and a destination whose footprint
 /// contains only holes is NaN. Pass the level-0 grid (already normalized, as
 /// `TileWriter` does with `2^n + 1` inputs) so the source dimensions match the
-/// tape metadata.
+/// table metadata.
 pub fn resample(
     data: &[u8],
     src_width: u32,
