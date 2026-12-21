@@ -4,7 +4,8 @@
 //! `compressed_data[name]` inside an `MResource`. It does not parse the
 //! surrounding Godot `.res` text wrapper.
 //!
-//! See `plans/mterrain-rs-codec-plan.md` for the full format specification.
+//! It also provides a tiled heightmap container with LOD levels
+//! (`TileWriter` / `TileReader`); see the README for the layout.
 
 mod compress;
 mod decode;
@@ -14,14 +15,16 @@ mod format;
 mod half;
 mod header;
 mod image;
+mod lod;
 mod metadata;
 mod qtq;
 mod tiles;
 
 pub use decode::{DecodedImage, decode};
 pub use encode::{EncodeOptions, encode, encode_heightmap};
-pub use format::{Compress, FileCompress, Format, MAX_TILE_SIZE, MIN_TILE_SIZE};
-pub use metadata::{Metadata, read_metadata, write_metadata};
+pub use format::{Compress, FileCompress, Format, MAX_LOD, MAX_TILE_SIZE, MIN_TILE_SIZE};
+pub use lod::{decimate, extract_tile};
+pub use metadata::{LevelInfo, Metadata, read_metadata, write_metadata};
 pub use tiles::{DecodedTile, TileOptions, TileReader, TileWriter, decode_tile};
 
 use thiserror::Error;

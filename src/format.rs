@@ -137,7 +137,9 @@ impl FileCompress {
 /// Magic for the tiled metadata blob ("MTIL" interpreted little-endian).
 pub const METADATA_MAGIC: u32 = 0x4C49_544D;
 /// Metadata blob format version.
-pub const METADATA_VERSION: u8 = 1;
+pub const METADATA_VERSION: u8 = 2;
+/// Highest LOD exponent representable in the metadata `lod_mask` (u16).
+pub const MAX_LOD: u8 = 15;
 /// Fixed size in bytes of the tiled metadata blob (blob 0).
 pub const METADATA_SIZE: usize = 48;
 /// Fixed size in bytes of a per-tile clear header.
