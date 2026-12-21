@@ -137,14 +137,155 @@ pub fn pad(
     Ok(out)
 }
 
-/// Resample a single stored tile directly from the original (unpadded) level-0
-/// grid, without materializing the padded map or the whole level-`k` grid.
+/// Shared per-tile geometry for the memory-bounded resample helpers.
+struct TileWindow {
+    stored: u32,
+    /// Level-0 samples per level-`k` sample (`logical0 / logical_k`).
+    s: f64,
+    /// Level-0 coordinate of the stored tile's top-left sample (fractional).
+    src_x0: f64,
+    src_y0: f64,
+}
+
+fn tile_window_params(
+    tx: u32,
+    ty: u32,
+    stored_side0: u32,
+    border: u8,
+    lod: u8,
+) -> Result<TileWindow> {
+    if stored_side0 == 0 || border as u32 >= stored_side0 {
+        return Err(Error::BadMetadata(format!(
+            "border {border} must be smaller than stored size {stored_side0}"
+        )));
+    }
+
+    let stored = stored_side0 >> lod;
+    if stored == 0 || border as u32 >= stored {
+        return Err(Error::BadMetadata(format!(
+            "lod {lod} leaves an empty tile (stored {stored} px, border {border})"
+        )));
+    }
+
+    let logical0 = (stored_side0 - border as u32) as f64;
+    let logical_k = (stored - border as u32) as f64;
+    let s = logical0 / logical_k;
+    let left = (border / 2) as f64;
+    let src_x0 = tx as f64 * logical0 - left * s;
+    let src_y0 = ty as f64 * logical0 - left * s;
+
+    Ok(TileWindow {
+        stored,
+        s,
+        src_x0,
+        src_y0,
+    })
+}
+
+/// Box-filter resample one stored tile, reading source heights through
+/// `sample(x, y)` (level-0 integer coordinates; NaN = hole or out of bounds).
+fn resample_tile_core(
+    mut sample: impl FnMut(i64, i64) -> f32,
+    tx: u32,
+    ty: u32,
+    stored_side0: u32,
+    border: u8,
+    lod: u8,
+) -> Result<Vec<u8>> {
+    let w = tile_window_params(tx, ty, stored_side0, border, lod)?;
+    let side = w.stored as usize;
+    let mut out = Vec::with_capacity(expected_len(w.stored, w.stored)?);
+
+    for sy in 0..side {
+        let gy0 = w.src_y0 + sy as f64 * w.s;
+        let gy1 = w.src_y0 + (sy + 1) as f64 * w.s;
+
+        for sx in 0..side {
+            let gx0 = w.src_x0 + sx as f64 * w.s;
+            let gx1 = w.src_x0 + (sx + 1) as f64 * w.s;
+            let mut sum = 0.0f64;
+            let mut weight = 0.0f64;
+            let x0 = gx0.floor() as i64;
+            let x1 = gx1.ceil() as i64;
+            let y0 = gy0.floor() as i64;
+            let y1 = gy1.ceil() as i64;
+
+            for yy in y0..y1 {
+                let wy = (gy1.min((yy + 1) as f64) - gy0.max(yy as f64)).max(0.0);
+                for xx in x0..x1 {
+                    let wx = (gx1.min((xx + 1) as f64) - gx0.max(xx as f64)).max(0.0);
+                    if wx <= 0.0 || wy <= 0.0 {
+                        continue;
+                    }
+
+                    let v = sample(xx, yy);
+                    if !v.is_nan() {
+                        let weight_part = wx * wy;
+                        sum += v as f64 * weight_part;
+                        weight += weight_part;
+                    }
+                }
+            }
+
+            let value = if weight > 0.0 {
+                (sum / weight) as f32
+            } else {
+                f32::NAN
+            };
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    Ok(out)
+}
+
+/// Resample a single stored tile from a per-sample height reader, without ever
+/// materializing a full level-0 grid.
 ///
-/// This is equivalent to `extract_tile(resample(pad(level0), …), tx, ty,
-/// stored_side0 >> lod, border)` and is intended for memory-bounded or
-/// streaming consumers with very large terrains. The halo around the tile's
-/// logical core is resampled at the same spacing; source samples outside
-/// `[0, level0_width) x [0, level0_height)` are treated as NaN holes.
+/// `sample(x, y)` is called only for in-bounds level-0 coordinates
+/// (`0 <= x < level0_width`, `0 <= y < level0_height`) and returns the height
+/// (NaN = hole). This is the most flexible, memory-bounded entry point: a
+/// baker can decode its native source on the fly instead of building an f32
+/// grid.
+pub fn resample_tile_from(
+    mut sample: impl FnMut(usize, usize) -> f32,
+    level0_width: u32,
+    level0_height: u32,
+    tx: u32,
+    ty: u32,
+    stored_side0: u32,
+    border: u8,
+    lod: u8,
+) -> Result<Vec<u8>> {
+    if level0_width == 0 || level0_height == 0 {
+        return Err(Error::BadWidth(0));
+    }
+
+    let w = level0_width as i64;
+    let h = level0_height as i64;
+    resample_tile_core(
+        |x, y| {
+            if x < 0 || y < 0 || x >= w || y >= h {
+                f32::NAN
+            } else {
+                sample(x as usize, y as usize)
+            }
+        },
+        tx,
+        ty,
+        stored_side0,
+        border,
+        lod,
+    )
+}
+
+/// Resample a single stored tile from a contiguous little-endian f32 level-0
+/// grid.
+///
+/// Equivalent to `extract_tile(resample(pad(level0), …), tx, ty,
+/// stored_side0 >> lod, border)`. Prefer `resample_tile_from` or
+/// `resample_tile_window` when the full level-0 grid is too large to keep in
+/// memory.
 pub fn resample_tile(
     data: &[u8],
     level0_width: u32,
@@ -155,14 +296,10 @@ pub fn resample_tile(
     border: u8,
     lod: u8,
 ) -> Result<Vec<u8>> {
-    if stored_side0 == 0 || border as u32 >= stored_side0 {
-        return Err(Error::BadMetadata(format!(
-            "border {border} must be smaller than stored size {stored_side0}"
-        )));
-    }
     if level0_width == 0 || level0_height == 0 {
         return Err(Error::BadWidth(0));
     }
+
     let expected = expected_len(level0_width, level0_height)?;
     if data.len() != expected {
         return Err(Error::BadDataLength {
@@ -170,64 +307,98 @@ pub fn resample_tile(
             got: data.len(),
         });
     }
-    let stored = stored_side0 >> lod;
-    if stored == 0 || border as u32 >= stored {
-        return Err(Error::BadMetadata(format!(
-            "lod {lod} leaves an empty tile (stored {stored} px, border {border})"
-        )));
+
+    let w = level0_width as i64;
+    let h = level0_height as i64;
+    let stride = level0_width as usize;
+    resample_tile_core(
+        |x, y| {
+            if x < 0 || y < 0 || x >= w || y >= h {
+                return f32::NAN;
+            }
+            let idx = (y as usize * stride + x as usize) * 4;
+            f32::from_le_bytes([data[idx], data[idx + 1], data[idx + 2], data[idx + 3]])
+        },
+        tx,
+        ty,
+        stored_side0,
+        border,
+        lod,
+    )
+}
+
+/// Integer level-0 source sample range `[x0, x1) x [y0, y1)` (unclipped) that
+/// a tile's box filter reads, for extracting a minimal window before
+/// `resample_tile_window`.
+pub fn tile_source_bounds(
+    tx: u32,
+    ty: u32,
+    stored_side0: u32,
+    border: u8,
+    lod: u8,
+) -> Result<(i64, i64, i64, i64)> {
+    let w = tile_window_params(tx, ty, stored_side0, border, lod)?;
+    let side = w.stored as f64;
+
+    Ok((
+        w.src_x0.floor() as i64,
+        (w.src_x0 + side * w.s).ceil() as i64,
+        w.src_y0.floor() as i64,
+        (w.src_y0 + side * w.s).ceil() as i64,
+    ))
+}
+
+/// Resample a single stored tile from a caller-extracted window of the level-0
+/// grid.
+///
+/// `window_x0` / `window_y0` are the level-0 coordinates of the window's
+/// top-left sample (they may be negative for a halo beyond the map); the
+/// window must cover the range returned by `tile_source_bounds`, with NaN in
+/// the cells outside the map. Samples outside the window are treated as NaN.
+pub fn resample_tile_window(
+    window: &[u8],
+    window_x0: i64,
+    window_y0: i64,
+    window_width: u32,
+    window_height: u32,
+    tx: u32,
+    ty: u32,
+    stored_side0: u32,
+    border: u8,
+    lod: u8,
+) -> Result<Vec<u8>> {
+    let expected = expected_len(window_width, window_height)?;
+    if window.len() != expected {
+        return Err(Error::BadDataLength {
+            expected,
+            got: window.len(),
+        });
     }
 
-    let logical0 = (stored_side0 - border as u32) as f64;
-    let logical_k = (stored - border as u32) as f64;
-    let s = logical0 / logical_k; // level-0 samples per level-k sample
-    let left = (border / 2) as f64;
-    let src_x0 = tx as f64 * logical0 - left * s;
-    let src_y0 = ty as f64 * logical0 - left * s;
-    let side = stored as usize;
-    let mut out = Vec::with_capacity(expected_len(stored, stored)?);
-    let nan = f32::NAN;
-    for sy in 0..side {
-        let gy0 = src_y0 + sy as f64 * s;
-        let gy1 = src_y0 + (sy + 1) as f64 * s;
-        for sx in 0..side {
-            let gx0 = src_x0 + sx as f64 * s;
-            let gx1 = src_x0 + (sx + 1) as f64 * s;
-            let mut sum = 0.0f64;
-            let mut weight = 0.0f64;
-            let x0 = gx0.floor() as i64;
-            let x1 = (gx1.ceil() as i64).min(level0_width as i64);
-            let y0 = gy0.floor() as i64;
-            let y1 = (gy1.ceil() as i64).min(level0_height as i64);
-            for yy in y0.max(0)..y1 {
-                let wy = (gy1.min((yy + 1) as f64) - gy0.max(yy as f64)).max(0.0);
-                for xx in x0.max(0)..x1 {
-                    let wx = (gx1.min((xx + 1) as f64) - gx0.max(xx as f64)).max(0.0);
-                    if wx <= 0.0 || wy <= 0.0 {
-                        continue;
-                    }
-                    let idx = ((yy as usize) * (level0_width as usize) + xx as usize) * 4;
-                    let v = f32::from_le_bytes([
-                        data[idx],
-                        data[idx + 1],
-                        data[idx + 2],
-                        data[idx + 3],
-                    ]);
-                    if !v.is_nan() {
-                        let w = wx * wy;
-                        sum += v as f64 * w;
-                        weight += w;
-                    }
-                }
+    let ww = window_width as i64;
+    let wh = window_height as i64;
+    let stride = window_width as usize;
+    resample_tile_core(
+        |x, y| {
+            let wx = x - window_x0;
+            let wy = y - window_y0;
+            if wx < 0 || wy < 0 || wx >= ww || wy >= wh {
+                return f32::NAN;
             }
-            let value = if weight > 0.0 {
-                (sum / weight) as f32
-            } else {
-                nan
-            };
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    Ok(out)
+            let idx = (wy as usize * stride + wx as usize) * 4;
+            f32::from_le_bytes([
+                window[idx],
+                window[idx + 1],
+                window[idx + 2],
+                window[idx + 3],
+            ])
+        },
+        tx,
+        ty,
+        stored_side0,
+        border,
+        lod,
+    )
 }
 
 /// Cut stored tile `(tx, ty)` out of a level grid, ready for
@@ -252,6 +423,7 @@ pub fn extract_tile(
             "border {border} must be smaller than stored size {stored_side}"
         )));
     }
+
     let expected = expected_len(level_width, level_height)?;
     if level_data.len() != expected {
         return Err(Error::BadDataLength {
@@ -259,22 +431,25 @@ pub fn extract_tile(
             got: level_data.len(),
         });
     }
+
     let logical = (stored_side - border as u32) as i64;
     let left = (border / 2) as i64;
     let x0 = tx as i64 * logical - left;
     let y0 = ty as i64 * logical - left;
     let side = stored_side as usize;
-    let nan = f32::NAN.to_le_bytes();
     let mut out = Vec::with_capacity(expected_len(stored_side, stored_side)?);
+
     for sy in 0..side as i64 {
         let gy = y0 + sy;
+
         for sx in 0..side as i64 {
             let gx = x0 + sx;
+
             if gx >= 0 && gy >= 0 && gx < level_width as i64 && gy < level_height as i64 {
                 let src = ((gy as usize) * (level_width as usize) + gx as usize) * 4;
                 out.extend_from_slice(&level_data[src..src + 4]);
             } else {
-                out.extend_from_slice(&nan);
+                out.extend_from_slice(&f32::NAN.to_le_bytes());
             }
         }
     }
@@ -303,6 +478,25 @@ mod tests {
             for x in x0..x0 + rw {
                 let src = ((y * w + x) as usize) * 4;
                 out.extend_from_slice(&data[src..src + 4]);
+            }
+        }
+        out
+    }
+
+    fn window_at(data: &[u8], w: u32, h: u32, x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<u8> {
+        let ww = (x1 - x0) as u32;
+        let wh = (y1 - y0) as u32;
+        let mut out = Vec::with_capacity((ww * wh * 4) as usize);
+        let nan = f32::NAN.to_le_bytes();
+
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h {
+                    let src = ((y as u32 * w + x as u32) as usize) * 4;
+                    out.extend_from_slice(&data[src..src + 4]);
+                } else {
+                    out.extend_from_slice(&nan);
+                }
             }
         }
         out
@@ -455,6 +649,60 @@ mod tests {
                             i / 4
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resample_tile_variants_are_identical() {
+        let (w, h) = (100u32, 80u32);
+        let data = grid(w, h);
+        let stored0 = 64u32;
+        let border = 4u8;
+        let logical0 = stored0 - border as u32;
+        let count_x = w.div_ceil(logical0);
+        let count_y = h.div_ceil(logical0);
+
+        for lod in 0..=2u8 {
+            for ty in 0..count_y {
+                for tx in 0..count_x {
+                    let full = resample_tile(&data, w, h, tx, ty, stored0, border, lod).unwrap();
+                    let from_closure = resample_tile_from(
+                        |x, y| at(&data, w, x as u32, y as u32),
+                        w,
+                        h,
+                        tx,
+                        ty,
+                        stored0,
+                        border,
+                        lod,
+                    )
+                    .unwrap();
+                    let (x0, x1, y0, y1) =
+                        tile_source_bounds(tx, ty, stored0, border, lod).unwrap();
+                    let win = window_at(&data, w, h, x0, y0, x1, y1);
+                    let from_window = resample_tile_window(
+                        &win,
+                        x0,
+                        y0,
+                        (x1 - x0) as u32,
+                        (y1 - y0) as u32,
+                        tx,
+                        ty,
+                        stored0,
+                        border,
+                        lod,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        full, from_closure,
+                        "lod {lod} tile ({tx},{ty}) closure mismatch"
+                    );
+                    assert_eq!(
+                        full, from_window,
+                        "lod {lod} tile ({tx},{ty}) window mismatch"
+                    );
                 }
             }
         }
