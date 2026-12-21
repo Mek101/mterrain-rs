@@ -69,9 +69,16 @@ impl LevelInfo {
         (self.count_x as usize).saturating_mul(self.count_y as usize)
     }
 
-    /// World distance between adjacent samples at this level, uniform across
+    /// World size of one sample cell (interval) at this level, uniform across
     /// tiles: `horizontal_scale * (stored_side - border) / logical`. Level 0 is
     /// padded to `count * logical`, so every tile shares this spacing.
+    ///
+    /// Placement is cell-based: tile `(tx, ty)` covers world cells
+    /// `[tx*logical, (tx+1)*logical)`, so its left/bottom edge sits at
+    /// `tx * logical * sample_spacing`. A mesh built from a tile needs
+    /// `logical + 1` samples per side to span those `logical` cells (the extra
+    /// sample is the shared edge, restored by
+    /// `decode(expand_two_plus_one = true)`).
     pub fn sample_spacing(&self, metadata: &Metadata) -> f32 {
         let logical0 = metadata.stored_side - metadata.border as u32;
         metadata.horizontal_scale * (logical0 as f32 / self.logical as f32)
