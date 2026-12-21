@@ -134,6 +134,7 @@ impl Header {
         } else {
             (None, None)
         };
+
         Ok(Self {
             flags,
             format,

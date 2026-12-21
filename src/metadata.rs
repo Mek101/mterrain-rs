@@ -136,13 +136,7 @@ impl Metadata {
     }
 }
 
-/// Serialize `metadata` into the fixed 48-byte blob-0 payload (version 2).
-///
-/// Byte map (little-endian): `0..4` magic "MTIL", `4` version, `5` flags
-/// (reserved, 0), `6..10` L0 count_x, `10..14` L0 count_y, `14..18`
-/// stored_side, `18..22` grid_width, `22..26` grid_height, `26..30`
-/// vertical_scale, `30` layout, `31` border, `32..36` horizontal_scale,
-/// `36..40` height_offset, `40..42` lod_mask, `42..48` reserved (0).
+/// Serialize `metadata` into the fixed 48-byte blob-0 payload.
 pub fn write_metadata(metadata: &Metadata) -> Result<Vec<u8>> {
     validate(metadata)?;
     let mut out = vec![0u8; METADATA_SIZE];
