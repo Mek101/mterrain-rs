@@ -30,28 +30,34 @@ pub struct Metadata {
     /// Sea-level height in world units.
     pub height_offset: f32,
     /// Set of stored LOD levels: bit `k` set means level `k` (the map
-    /// decimated by `2^k`) is present. Bit 0 (full resolution) is mandatory.
+    /// box-resampled to the level's target grid) is present. Bit 0 (full
+    /// resolution) is mandatory.
     pub lod_mask: u16,
 }
 
 /// Geometry of one stored LOD level.
 ///
-/// Level `lod` holds the map decimated by `factor = 2^lod`
-/// (`L_lod[x, y] = L_0[x * factor, y * factor]`), re-tiled with the same
-/// `stored_side` and `border` as level 0. All sizes are in level pixels.
+/// Level `lod` holds the level-0 map box-resampled to the level's target grid
+/// (`count * logical` per axis), re-tiled with a halved stored side
+/// (`stored_side >> lod`) and the constant halo `border`. All sizes are in
+/// level pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LevelInfo {
     /// LOD exponent (0 = full resolution).
     pub lod: u8,
-    /// Decimation factor `2^lod`.
+    /// `2^lod`.
     pub factor: u32,
-    /// Level grid width in pixels: `ceil(grid_width / factor)`.
+    /// Stored tile side at this level: `stored_side >> lod` (power of two).
+    pub stored_side: u32,
+    /// Unique logical core side at this level: `stored_side - border`.
+    pub logical: u32,
+    /// Level grid width in pixels (the box-resampled target).
     pub grid_width: u32,
-    /// Level grid height in pixels: `ceil(grid_height / factor)`.
+    /// Level grid height in pixels (the box-resampled target).
     pub grid_height: u32,
-    /// Tile columns at this level.
+    /// Tile columns at this level (constant across levels).
     pub count_x: u32,
-    /// Tile rows at this level.
+    /// Tile rows at this level (constant across levels).
     pub count_y: u32,
     /// Blob index of this level's tile `(0, 0)`; its tiles follow row-major.
     pub first_blob: usize,
@@ -64,9 +70,8 @@ impl LevelInfo {
     }
 
     /// World distance between adjacent samples at this level
-    /// (`horizontal_scale * factor`).
     pub fn sample_spacing(&self, metadata: &Metadata) -> f32 {
-        metadata.horizontal_scale * self.factor as f32
+        metadata.horizontal_scale * (metadata.grid_width as f32 / self.grid_width as f32)
     }
 }
 
@@ -78,7 +83,7 @@ impl Metadata {
             .fold(0usize, |acc, l| acc.saturating_add(l.tile_count()))
     }
 
-    /// Logical tile size: the unique (non-halo) core of each tile.
+    /// Logical tile size at level 0: the unique (non-halo) core of each tile.
     pub fn logical_side(self) -> u32 {
         self.stored_side.saturating_sub(self.border as u32)
     }
@@ -104,22 +109,32 @@ impl Metadata {
     }
 
     fn level_shape(self, lod: u8, first_blob: usize) -> LevelInfo {
-        let factor = 1u32 << lod;
-        let grid_width = self.grid_width.div_ceil(factor);
-        let grid_height = self.grid_height.div_ceil(factor);
-        let logical = self.logical_side();
-        let (count_x, count_y) = if logical == 0 {
-            (0, 0)
+        let stored_side = self.stored_side >> lod;
+        let logical = stored_side - self.border as u32;
+
+        // Level 0 keeps the original (lossless) grid; every other level is
+        // resampled to `count * logical` so the tile count stays constant.
+        let grid_width = if lod == 0 {
+            self.grid_width
         } else {
-            (grid_width.div_ceil(logical), grid_height.div_ceil(logical))
+            self.count_x * logical
         };
+
+        let grid_height = if lod == 0 {
+            self.grid_height
+        } else {
+            self.count_y * logical
+        };
+
         LevelInfo {
             lod,
-            factor,
+            factor: 1u32 << lod,
+            stored_side,
+            logical,
             grid_width,
             grid_height,
-            count_x,
-            count_y,
+            count_x: self.count_x,
+            count_y: self.count_y,
             first_blob,
         }
     }
@@ -130,6 +145,7 @@ impl Metadata {
         if tx >= level.count_x || ty >= level.count_y {
             return None;
         }
+
         let index = (level.first_blob as u64)
             .checked_add((ty as u64) * (level.count_x as u64) + (tx as u64))?;
         usize::try_from(index).ok()
@@ -257,6 +273,24 @@ pub(crate) fn validate(metadata: &Metadata) -> Result<()> {
             "tile counts ({}, {}) do not match ceil(grid/logical) = ({}, {})",
             metadata.count_x, metadata.count_y, expected_x, expected_y
         )));
+    }
+    // Every stored LOD must keep a power-of-two tile of at least MIN_TILE_SIZE
+    // and a non-empty logical core once the constant border is carved out.
+    for k in 0..=MAX_LOD {
+        if metadata.lod_mask & (1 << k) != 0 {
+            let stored = metadata.stored_side >> k;
+            if stored < MIN_TILE_SIZE {
+                return Err(Error::BadMetadata(format!(
+                    "lod {k} would need a stored tile of {stored} px, below the minimum {MIN_TILE_SIZE}"
+                )));
+            }
+            if stored <= metadata.border as u32 {
+                return Err(Error::BadMetadata(format!(
+                    "lod {k} would have an empty logical core (stored {stored} px, border {})",
+                    metadata.border
+                )));
+            }
+        }
     }
     // Total tiles over all levels; `1 + total` records must fit a tape (u32).
     let mut total = 0u64;

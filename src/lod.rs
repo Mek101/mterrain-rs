@@ -1,12 +1,12 @@
 //! Helpers for producing the per-level tiles of a LOD tape.
 //!
-//! Level `k` of a tiled tape is the level-0 map decimated by `2^k`
-//! (`L_k[x, y] = L_0[x * 2^k, y * 2^k]`), re-tiled with the same stored tile
-//! size and border. Decimation keeps coarse samples on the fine lattice, so
-//! meshes at adjacent levels share vertices and do not crack (this matches
-//! the runtime LOD of the upstream MTerrain plugin).
+//! Level `k` of a tiled tape is a box-filter resample of the level-0 map to
+//! the level's target grid size (`count_x * logical_k` per axis), so the tile
+//! count stays constant across levels. Stored tiles keep a power-of-two side
+//! (`stored_side >> k`) and a constant halo border, leaving the unique logical
+//! core `stored_side >> k - border`. Coarse samples no longer sit on the
+//! level-0 lattice, so the consumer must stitch seams between LOD levels.
 
-use crate::format::MAX_LOD;
 use crate::{Error, Result};
 
 fn expected_len(width: u32, height: u32) -> Result<usize> {
@@ -16,41 +16,82 @@ fn expected_len(width: u32, height: u32) -> Result<usize> {
         .ok_or_else(|| Error::BadMetadata("grid byte length overflow".into()))
 }
 
-/// Decimate a little-endian f32 grid by `2^lod`, keeping the samples whose
-/// coordinates are multiples of `2^lod`.
+/// Box (area-average) resample a little-endian f32 grid from
+/// `src_width x src_height` to `dst_width x dst_height`.
 ///
-/// Returns the level grid bytes and its dimensions
-/// `(ceil(width / 2^lod), ceil(height / 2^lod))`. NaN holes pass through.
-/// Pass the level-0 grid (already normalized, as `TileWriter` does with
-/// `2^n + 1` inputs) so the level dimensions match the tape metadata.
-pub fn decimate(data: &[u8], width: u32, height: u32, lod: u8) -> Result<(Vec<u8>, u32, u32)> {
-    if lod > MAX_LOD {
-        return Err(Error::BadMetadata(format!(
-            "lod {lod} exceeds the maximum {MAX_LOD}"
-        )));
-    }
-    if width == 0 || height == 0 {
+/// Each destination sample is the coverage-weighted average of every source
+/// sample under it; NaN holes are skipped, and a destination whose footprint
+/// contains only holes is NaN. Pass the level-0 grid (already normalized, as
+/// `TileWriter` does with `2^n + 1` inputs) so the source dimensions match the
+/// tape metadata.
+pub fn resample(
+    data: &[u8],
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+) -> Result<Vec<u8>> {
+    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
         return Err(Error::BadWidth(0));
     }
-    let expected = expected_len(width, height)?;
+    let expected = expected_len(src_width, src_height)?;
     if data.len() != expected {
         return Err(Error::BadDataLength {
             expected,
             got: data.len(),
         });
     }
-    let step = 1u32 << lod;
-    let out_w = width.div_ceil(step);
-    let out_h = height.div_ceil(step);
-    let mut out = Vec::with_capacity(expected_len(out_w, out_h)?);
-    for y in 0..out_h {
-        let row = (y as usize) * (step as usize) * (width as usize);
-        for x in 0..out_w {
-            let src = (row + (x as usize) * (step as usize)) * 4;
-            out.extend_from_slice(&data[src..src + 4]);
+
+    let x_scale = src_width as f64 / dst_width as f64;
+    let y_scale = src_height as f64 / dst_height as f64;
+    let mut out = Vec::with_capacity(expected_len(dst_width, dst_height)?);
+
+    for dy in 0..dst_height {
+        let y0 = dy as f64 * y_scale;
+        let y1 = (dy + 1) as f64 * y_scale;
+
+        for dx in 0..dst_width {
+            let x0 = dx as f64 * x_scale;
+            let x1 = (dx + 1) as f64 * x_scale;
+            let mut sum = 0.0f64;
+            let mut weight = 0.0f64;
+            let sx0 = x0.floor() as i64;
+            let sx1 = (x1.ceil() as i64).min(src_width as i64);
+            let sy0 = y0.floor() as i64;
+            let sy1 = (y1.ceil() as i64).min(src_height as i64);
+
+            for sy in sy0..sy1 {
+                let wy = (y1.min((sy + 1) as f64) - y0.max(sy as f64)).max(0.0);
+
+                for sx in sx0..sx1 {
+                    let wx = (x1.min((sx + 1) as f64) - x0.max(sx as f64)).max(0.0);
+                    if wx <= 0.0 || wy <= 0.0 {
+                        continue;
+                    }
+
+                    let src = ((sy as usize) * (src_width as usize) + sx as usize) * 4;
+                    let v = f32::from_le_bytes([
+                        data[src],
+                        data[src + 1],
+                        data[src + 2],
+                        data[src + 3],
+                    ]);
+                    if !v.is_nan() {
+                        let w = wx * wy;
+                        sum += v as f64 * w;
+                        weight += w;
+                    }
+                }
+            }
+            let value = if weight > 0.0 {
+                (sum / weight) as f32
+            } else {
+                f32::NAN
+            };
+            out.extend_from_slice(&value.to_le_bytes());
         }
     }
-    Ok((out, out_w, out_h))
+    Ok(out)
 }
 
 /// Cut stored tile `(tx, ty)` out of a level grid, ready for
@@ -121,26 +162,63 @@ mod tests {
     }
 
     #[test]
-    fn decimate_picks_lattice_samples() {
-        let (w, h) = (50, 30);
+    fn resample_identity_copies_grid() {
+        let (w, h) = (8, 6);
         let data = grid(w, h);
-        for lod in 0..=6u8 {
-            let (out, ow, oh) = decimate(&data, w, h, lod).unwrap();
-            let step = 1u32 << lod;
-            assert_eq!((ow, oh), (w.div_ceil(step), h.div_ceil(step)));
-            for y in 0..oh {
-                for x in 0..ow {
-                    assert_eq!(at(&out, ow, x, y), at(&data, w, x * step, y * step));
-                }
-            }
+        let out = resample(&data, w, h, w, h).unwrap();
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn resample_averages_a_block() {
+        // 2x2 -> 1x1 averages all four samples.
+        let data: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let out = resample(&data, 2, 2, 1, 1).unwrap();
+        let v = f32::from_le_bytes(out[0..4].try_into().unwrap());
+        assert_eq!(v, 2.5);
+    }
+
+    #[test]
+    fn resample_skips_nan_holes() {
+        let data: Vec<u8> = [f32::NAN, 2.0f32, 3.0, 4.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let out = resample(&data, 2, 2, 1, 1).unwrap();
+        let v = f32::from_le_bytes(out[0..4].try_into().unwrap());
+        assert_eq!(v, 3.0); // (2 + 3 + 4) / 3
+    }
+
+    #[test]
+    fn resample_all_nan_stays_nan() {
+        let data: Vec<u8> = [f32::NAN; 4]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let out = resample(&data, 2, 2, 1, 1).unwrap();
+        let v = f32::from_le_bytes(out[0..4].try_into().unwrap());
+        assert!(v.is_nan());
+    }
+
+    #[test]
+    fn resample_constant_grid_stays_constant() {
+        let (w, h) = (16u32, 16u32);
+        let data: Vec<u8> = (0..w * h).flat_map(|_| 7.5f32.to_le_bytes()).collect();
+        let out = resample(&data, w, h, 4, 4).unwrap();
+        for i in (0..out.len()).step_by(4) {
+            let v = f32::from_le_bytes(out[i..i + 4].try_into().unwrap());
+            assert_eq!(v, 7.5);
         }
     }
 
     #[test]
-    fn decimate_rejects_bad_input() {
-        assert!(decimate(&grid(4, 4), 4, 4, MAX_LOD + 1).is_err());
-        assert!(decimate(&grid(4, 4), 4, 5, 1).is_err());
-        assert!(decimate(&[], 0, 4, 1).is_err());
+    fn resample_rejects_bad_input() {
+        assert!(resample(&grid(4, 4), 4, 5, 2, 2).is_err());
+        assert!(resample(&[], 0, 4, 2, 2).is_err());
+        assert!(resample(&grid(4, 4), 4, 4, 0, 2).is_err());
     }
 
     #[test]
