@@ -1128,6 +1128,37 @@ mod tests {
     }
 
     #[test]
+    fn lod_raw_odd_border_roundtrip() {
+        check_lod_roundtrip(
+            &TileOptions {
+                stored_side: 16,
+                border: 3,
+                compress_qtq: false,
+                file_compress: FileCompress::None,
+                lod_levels: vec![0, 2, 5],
+                ..Default::default()
+            },
+            0.0,
+        );
+    }
+
+    #[test]
+    fn lod_qtq_zstd_odd_border_roundtrip() {
+        check_lod_roundtrip(
+            &TileOptions {
+                stored_side: 16,
+                border: 5,
+                compress_qtq: true,
+                file_compress: FileCompress::Zstd,
+                accuracy: 0.05,
+                lod_levels: vec![0, 1, 2, 3, 4],
+                ..Default::default()
+            },
+            0.1,
+        );
+    }
+
+    #[test]
     fn lod_writer_tile_count_enforced() {
         use std::io::Cursor;
 

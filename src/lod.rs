@@ -58,7 +58,8 @@ pub fn decimate(data: &[u8], width: u32, height: u32, lod: u8) -> Result<(Vec<u8
 ///
 /// The tile is `stored_side * stored_side` little-endian f32 values. Its
 /// logical core starts at level pixel `(tx, ty) * (stored_side - border)`,
-/// with `border / 2` halo pixels before it on each axis and the rest after.
+/// with `border / 2` (floor) halo pixels before it on each axis and the rest
+/// after; when `border` is odd, the extra pixel goes after (right/bottom).
 /// Samples outside the level grid are NaN.
 pub fn extract_tile(
     level_data: &[u8],
@@ -156,5 +157,30 @@ mod tests {
         // Right of the map (gx = 10 + 15 = 25 >= 20) is NaN.
         assert!(at(&tile, 16, 15, 5).is_nan());
         assert!(extract_tile(&data, w, h, 0, 0, 16, 16).is_err());
+    }
+
+    #[test]
+    fn extract_tile_odd_border_puts_extra_pixel_after() {
+        let (w, h) = (20, 20);
+        let data = grid(w, h);
+        // stored 16, border 3 -> logical 13, left = 1 halo pixel before the
+        // core and border - left = 2 after; the extra odd pixel goes after.
+        let tile = extract_tile(&data, w, h, 0, 0, 16, 3).unwrap();
+        assert_eq!(tile.len(), 16 * 16 * 4);
+        // Left halo (local 0, y=1) is one level pixel before x=0 -> NaN.
+        assert!(at(&tile, 16, 0, 1).is_nan());
+        // Top halo (x=1, local 0) is one level pixel before y=0 -> NaN.
+        assert!(at(&tile, 16, 1, 0).is_nan());
+        // Core origin (local 1, y=1) is level pixel (0, 0).
+        assert_eq!(at(&tile, 16, 1, 1), at(&data, w, 0, 0));
+        // Core spans 13 px: local 13 maps to level x = 12.
+        assert_eq!(at(&tile, 16, 13, 1), at(&data, w, 12, 0));
+        // Halo after starts at local 14: level x = 13 (extra odd pixel).
+        assert_eq!(at(&tile, 16, 14, 1), at(&data, w, 13, 0));
+        // Second halo pixel after: level x = 14.
+        assert_eq!(at(&tile, 16, 15, 1), at(&data, w, 14, 0));
+        // Same split on the y axis: the extra halo pixel goes to the bottom.
+        assert_eq!(at(&tile, 16, 1, 14), at(&data, w, 0, 13));
+        assert_eq!(at(&tile, 16, 1, 15), at(&data, w, 0, 14));
     }
 }
