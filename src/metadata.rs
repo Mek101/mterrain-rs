@@ -69,9 +69,12 @@ impl LevelInfo {
         (self.count_x as usize).saturating_mul(self.count_y as usize)
     }
 
-    /// World distance between adjacent samples at this level
+    /// World distance between adjacent samples at this level, uniform across
+    /// tiles: `horizontal_scale * (stored_side - border) / logical`. Level 0 is
+    /// padded to `count * logical`, so every tile shares this spacing.
     pub fn sample_spacing(&self, metadata: &Metadata) -> f32 {
-        metadata.horizontal_scale * (metadata.grid_width as f32 / self.grid_width as f32)
+        let logical0 = metadata.stored_side - metadata.border as u32;
+        metadata.horizontal_scale * (logical0 as f32 / self.logical as f32)
     }
 }
 
@@ -112,19 +115,11 @@ impl Metadata {
         let stored_side = self.stored_side >> lod;
         let logical = stored_side - self.border as u32;
 
-        // Level 0 keeps the original (lossless) grid; every other level is
-        // resampled to `count * logical` so the tile count stays constant.
-        let grid_width = if lod == 0 {
-            self.grid_width
-        } else {
-            self.count_x * logical
-        };
-
-        let grid_height = if lod == 0 {
-            self.grid_height
-        } else {
-            self.count_y * logical
-        };
+        // Every level's grid is `count * logical` (level 0 included): the
+        // caller pads level 0 to `count * logical0` so tile boundaries stay
+        // aligned across LODs.
+        let grid_width = self.count_x.saturating_mul(logical);
+        let grid_height = self.count_y.saturating_mul(logical);
 
         LevelInfo {
             lod,
