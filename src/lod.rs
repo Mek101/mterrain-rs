@@ -2,10 +2,13 @@
 //!
 //! Level `k` of a tiled tape is a box-filter resample of the level-0 map to
 //! the level's target grid size (`count_x * logical_k` per axis), so the tile
-//! count stays constant across levels. Stored tiles keep a power-of-two side
-//! (`stored_side >> k`) and a constant halo border, leaving the unique logical
-//! core `stored_side >> k - border`. Coarse samples no longer sit on the
-//! level-0 lattice, so the consumer must stitch seams between LOD levels.
+//! count stays constant across levels. Level 0 is first padded (NaN, right and
+//! bottom) to `count * logical0`, so a uniform resample keeps every tile's
+//! boundary anchored to the same level-0 rectangle. Stored tiles keep a
+//! power-of-two side (`stored_side >> k`) and a constant halo border, leaving
+//! the unique logical core `stored_side >> k - border`. Coarse samples no
+//! longer sit on the level-0 lattice, so the consumer must stitch seams
+//! between LOD levels.
 
 use crate::{Error, Result};
 
@@ -94,6 +97,46 @@ pub fn resample(
     Ok(out)
 }
 
+/// Pad a little-endian f32 grid on the right and bottom with NaN up to
+/// `dst_width x dst_height`, so level 0 becomes `count * logical0` and a
+/// uniform resample keeps tile boundaries aligned across LODs.
+pub fn pad(
+    data: &[u8],
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+) -> Result<Vec<u8>> {
+    if src_width == 0 || src_height == 0 {
+        return Err(Error::BadWidth(0));
+    }
+    if dst_width < src_width || dst_height < src_height {
+        return Err(Error::BadMetadata(format!(
+            "pad target {dst_width}x{dst_height} is smaller than source {src_width}x{src_height}"
+        )));
+    }
+    let expected = expected_len(src_width, src_height)?;
+    if data.len() != expected {
+        return Err(Error::BadDataLength {
+            expected,
+            got: data.len(),
+        });
+    }
+    let mut out = Vec::with_capacity(expected_len(dst_width, dst_height)?);
+    let nan = f32::NAN.to_le_bytes();
+    for y in 0..dst_height {
+        for x in 0..dst_width {
+            if x < src_width && y < src_height {
+                let src = ((y * src_width + x) as usize) * 4;
+                out.extend_from_slice(&data[src..src + 4]);
+            } else {
+                out.extend_from_slice(&nan);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Cut stored tile `(tx, ty)` out of a level grid, ready for
 /// `TileWriter::add_tile`.
 ///
@@ -161,6 +204,17 @@ mod tests {
         f32::from_le_bytes(data[i..i + 4].try_into().unwrap())
     }
 
+    fn region(data: &[u8], w: u32, x0: u32, y0: u32, rw: u32, rh: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity((rw * rh * 4) as usize);
+        for y in y0..y0 + rh {
+            for x in x0..x0 + rw {
+                let src = ((y * w + x) as usize) * 4;
+                out.extend_from_slice(&data[src..src + 4]);
+            }
+        }
+        out
+    }
+
     #[test]
     fn resample_identity_copies_grid() {
         let (w, h) = (8, 6);
@@ -219,6 +273,59 @@ mod tests {
         assert!(resample(&grid(4, 4), 4, 5, 2, 2).is_err());
         assert!(resample(&[], 0, 4, 2, 2).is_err());
         assert!(resample(&grid(4, 4), 4, 4, 0, 2).is_err());
+    }
+
+    #[test]
+    fn pad_fills_nan_and_copies() {
+        let (w, h) = (2u32, 2u32);
+        let data = grid(w, h);
+        let out = pad(&data, w, h, 4, 3).unwrap();
+        assert_eq!(out.len(), 4 * 3 * 4);
+        assert_eq!(at(&out, 4, 0, 0), at(&data, w, 0, 0));
+        assert_eq!(at(&out, 4, 1, 1), at(&data, w, 1, 1));
+        assert!(at(&out, 4, 2, 0).is_nan());
+        assert!(at(&out, 4, 0, 2).is_nan());
+        assert!(at(&out, 4, 3, 2).is_nan());
+    }
+
+    #[test]
+    fn pad_then_resample_anchors_tiles_to_level0_rectangles() {
+        // gw0 = 1000 is not a multiple of logical0 = 60. Without padding the
+        // global resample drifts per tile; with padding every LOD tile
+        // resamples from its own level-0 rectangle [tx*60, (tx+1)*60).
+        let (w, h) = (1000u32, 1000u32);
+        let data = grid(w, h);
+        let stored0 = 64u32;
+        let border = 4u8;
+        let logical0 = stored0 - border as u32; // 60
+        let count = w.div_ceil(logical0); // 17
+        let pad_w = count * logical0;
+        let padded = pad(&data, w, h, pad_w, pad_w).unwrap();
+
+        for lod in 1..=2u8 {
+            let stored = stored0 >> lod;
+            let logical = stored - border as u32;
+            let gw = count * logical;
+            let level = resample(&padded, pad_w, pad_w, gw, gw).unwrap();
+            for tx in [0u32, 8, 16] {
+                let src_region = region(&padded, pad_w, tx * logical0, 0, logical0, logical0);
+                let expected = resample(&src_region, logical0, logical0, logical, logical).unwrap();
+                let tile = extract_tile(&level, gw, gw, tx, 0, stored, border).unwrap();
+                let left = (border / 2) as u32;
+                for y in 0..logical {
+                    for x in 0..logical {
+                        let ti = (((y + left) * stored + (x + left)) * 4) as usize;
+                        let ei = ((y * logical + x) * 4) as usize;
+                        let a = f32::from_le_bytes(tile[ti..ti + 4].try_into().unwrap());
+                        let b = f32::from_le_bytes(expected[ei..ei + 4].try_into().unwrap());
+                        assert!(
+                            (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-3,
+                            "lod {lod} tile {tx} local ({x},{y}): got {a}, expected {b}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

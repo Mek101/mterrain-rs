@@ -959,7 +959,7 @@ mod tests {
                     factor: 1,
                     stored_side: 64,
                     logical: 60,
-                    grid_width: 250,
+                    grid_width: 300,
                     grid_height: 120,
                     count_x: 5,
                     count_y: 2,
@@ -999,7 +999,7 @@ mod tests {
         assert_eq!(m.blob_index(2, 4, 1), Some(30));
         assert_eq!(m.blob_index(2, 5, 0), None);
         assert_eq!(m.blob_index(3, 0, 0), None);
-        assert!((levels[2].sample_spacing(&m) - 8.333_333).abs() < 1e-3);
+        assert!((levels[2].sample_spacing(&m) - 10.0).abs() < 1e-3);
     }
 
     #[test]
@@ -1051,18 +1051,23 @@ mod tests {
     }
 
     /// Encode every level of a logical grid by following `next_tile`, using
-    /// the public `resample` / `extract_tile` helpers.
+    /// the public `pad` / `resample` / `extract_tile` helpers.
     fn encode_lod_grid(data: &[u8], width: u32, height: u32, opts: &TileOptions) -> Vec<u8> {
         use std::io::Cursor;
 
         let mut writer =
             TileWriter::new(Cursor::new(Vec::new()), width, height, opts.clone()).unwrap();
+        let meta = *writer.metadata();
+        let logical0 = meta.stored_side - meta.border as u32;
+        let pad_w = meta.count_x * logical0;
+        let pad_h = meta.count_y * logical0;
+        let padded = crate::lod::pad(data, width, height, pad_w, pad_h).unwrap();
         let mut current: Option<(u8, Vec<u8>, u32, u32)> = None;
         while let Some((lod, tx, ty)) = writer.next_tile() {
             if current.as_ref().is_none_or(|c| c.0 != lod) {
                 let info = writer.metadata().level(lod).unwrap();
                 let level =
-                    crate::lod::resample(data, width, height, info.grid_width, info.grid_height)
+                    crate::lod::resample(&padded, pad_w, pad_h, info.grid_width, info.grid_height)
                         .unwrap();
                 current = Some((lod, level, info.grid_width, info.grid_height));
             }
@@ -1093,11 +1098,16 @@ mod tests {
         let lods: Vec<u8> = meta.levels().map(|l| l.lod).collect();
         assert_eq!(lods, opts.lod_levels);
 
+        let logical0 = meta.stored_side - meta.border as u32;
+        let pad_w = meta.count_x * logical0;
+        let pad_h = meta.count_y * logical0;
+        let padded = crate::lod::pad(&data, w, h, pad_w, pad_h).unwrap();
         let left = (meta.border / 2) as i64;
         for level in meta.levels() {
-            // Expected level grid: box-resampled from level 0.
+            // Expected level grid: box-resampled from the padded level 0.
             let expected_level =
-                crate::lod::resample(&data, w, h, level.grid_width, level.grid_height).unwrap();
+                crate::lod::resample(&padded, pad_w, pad_h, level.grid_width, level.grid_height)
+                    .unwrap();
             let logical = level.logical as i64;
             for ty in 0..level.count_y {
                 for tx in 0..level.count_x {
