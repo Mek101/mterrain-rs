@@ -1,8 +1,9 @@
 //! Tiled heightmap storage: per-tile records and whole-map encode/decode.
 //!
-//! Layout (see `plans/mterrain-rs-format-plan.md`, Part 2):
+//! Layout:
 //! - blob 0: 48-byte metadata (`Metadata`).
-//! - blobs 1..N: one tile record each, row-major. A tile record is a 14-byte
+//! - blobs 1..N: one tile record each, grouped by LOD level in increasing
+//!   `lod` order and row-major within a level. A tile record is a 14-byte
 //!   clear header followed by the optionally Zstd-compressed body.
 
 use std::io::{Read, Seek};
@@ -14,10 +15,10 @@ use crate::compress;
 use crate::flatten;
 use crate::format::{
     FLAG_COMPRESSION_QTQ, FLAG_COMPRESSION_ZSTD, FLAG_FLATTEN_OLS, FLATTEN_MIN_HEIGHT_DIFF,
-    FLATTEN_SECTION_HEADER_SIZE, FLATTEN_SECTION_WIDTH, FileCompress, MAX_TILE_SIZE, METADATA_SIZE,
-    MIN_BLOCK_SIZE, MIN_TILE_SIZE, QTQ_HEADER_SIZE, TILE_HEADER_SIZE,
+    FLATTEN_SECTION_HEADER_SIZE, FLATTEN_SECTION_WIDTH, FileCompress, MAX_LOD, MAX_TILE_SIZE,
+    METADATA_SIZE, MIN_BLOCK_SIZE, MIN_TILE_SIZE, QTQ_HEADER_SIZE, TILE_HEADER_SIZE,
 };
-use crate::metadata::{self, Metadata};
+use crate::metadata::{self, LevelInfo, Metadata};
 use crate::qtq;
 use crate::{Error, Result};
 
@@ -43,6 +44,10 @@ pub struct TileOptions {
     pub horizontal_scale: f32,
     /// Sea-level height in world units, stored in the metadata;
     pub height_offset: f32,
+    /// LOD levels to store, as exponents: level `k` is the map decimated by
+    /// `2^k`. Must be strictly increasing, start with 0 and not exceed
+    /// `MAX_LOD`. E.g. `[0, 2, 4]` stores factors 1, 4 and 16.
+    pub lod_levels: Vec<u8>,
 }
 
 impl Default for TileOptions {
@@ -56,6 +61,7 @@ impl Default for TileOptions {
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
             height_offset: 0.0,
+            lod_levels: vec![0],
         }
     }
 }
@@ -65,20 +71,48 @@ impl TileOptions {
     pub fn logical_size(&self) -> u32 {
         self.stored_side.saturating_sub(self.border as u32)
     }
+
+    /// Validate `lod_levels` and convert it to the metadata bitmask.
+    fn lod_mask(&self) -> Result<u16> {
+        if self.lod_levels.first() != Some(&0) {
+            return Err(Error::BadMetadata(
+                "lod_levels must start with level 0".into(),
+            ));
+        }
+        let mut mask = 0u16;
+        let mut prev: Option<u8> = None;
+        for &lod in &self.lod_levels {
+            if lod > MAX_LOD {
+                return Err(Error::BadMetadata(format!(
+                    "lod {lod} exceeds the maximum {MAX_LOD}"
+                )));
+            }
+            if prev.is_some_and(|p| lod <= p) {
+                return Err(Error::BadMetadata(
+                    "lod_levels must be strictly increasing".into(),
+                ));
+            }
+            prev = Some(lod);
+            mask |= 1 << lod;
+        }
+        Ok(mask)
+    }
 }
 
 /// A decoded tile: the full stored grid plus the valid (cropped) extents.
 #[derive(Debug, Clone)]
 pub struct DecodedTile {
+    /// LOD level of this tile (0 = full resolution).
+    pub lod: u8,
     pub tile_x: u32,
     pub tile_y: u32,
     /// Stored tile side length in pixels (includes the halo border).
     pub stored_side: u32,
     /// Total halo border in pixels across each axis.
     pub border: u8,
-    /// Valid column range within the logical grid.
+    /// Valid column range within the level's logical grid (level pixels).
     pub valid_x: Range<u32>,
-    /// Valid row range within the logical grid.
+    /// Valid row range within the level's logical grid (level pixels).
     pub valid_y: Range<u32>,
     pub min_height: f32,
     pub max_height: f32,
@@ -104,11 +138,14 @@ pub struct TileReader<R> {
     verify: bool,
 }
 
-/// Streaming tiled writer. Feed full tiles in row-major order and finalize
-/// with `finish`; the blob-tape container is an implementation detail.
+/// Streaming tiled writer. Feed full tiles level by level (increasing `lod`),
+/// row-major within each level, and finalize with `finish`; `next_tile`
+/// reports which tile is expected next. The blob-tape container is an
+/// implementation detail.
 pub struct TileWriter<W: std::io::Write + Seek> {
     writer: blob_tape::Writer<W>,
     options: TileOptions,
+    metadata: Metadata,
     written: u32,
     total: u32,
 }
@@ -116,9 +153,11 @@ pub struct TileWriter<W: std::io::Write + Seek> {
 impl<W: std::io::Write + Seek> TileWriter<W> {
     /// Applies the global 2^n+1 trailing-edge normalization to `width` /
     /// `height`, writes the metadata blob, and returns a writer that must be
-    /// fed exactly `count_x * count_y` full tiles in row-major order.
+    /// fed exactly `metadata().tile_count()` full tiles: every tile of each
+    /// level in `options.lod_levels`, in tape order.
     pub fn new(dst: W, width: u32, height: u32, options: TileOptions) -> Result<Self> {
         validate_options(&options)?;
+        let lod_mask = options.lod_mask()?;
         let width = normalize_edge_dimension(width);
         let height = normalize_edge_dimension(height);
         if width == 0 || height == 0 {
@@ -137,6 +176,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
             vertical_scale: options.vertical_scale,
             horizontal_scale: options.horizontal_scale,
             height_offset: options.height_offset,
+            lod_mask,
         };
         metadata::validate(&metadata)?;
         let tile_count = metadata.tile_count();
@@ -151,9 +191,31 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         Ok(Self {
             writer,
             options,
+            metadata,
             written: 0,
             total,
         })
+    }
+
+    /// Metadata written to blob 0, including the per-level geometry.
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    /// The `(lod, tile_x, tile_y)` that the next `add_tile` call stores, or
+    /// `None` once every tile has been written.
+    pub fn next_tile(&self) -> Option<(u8, u32, u32)> {
+        if self.written >= self.total {
+            return None;
+        }
+        let blob = 1 + self.written as usize;
+        self.metadata
+            .levels()
+            .find(|l| blob < l.first_blob + l.tile_count())
+            .map(|l| {
+                let local = (blob - l.first_blob) as u32;
+                (l.lod, local % l.count_x, local / l.count_x)
+            })
     }
 
     /// Encode and append one full tile. `data` is `stored_side * stored_side * 4`
@@ -206,17 +268,17 @@ fn normalize_edge_dimension(value: u32) -> u32 {
     }
 }
 
-/// Decode one tile record using the shared metadata and its coordinates.
+/// Decode one tile record using the shared metadata, its level and its
+/// coordinates within that level.
 pub fn decode_tile(
     record: &[u8],
     metadata: &Metadata,
+    lod: u8,
     tile_x: u32,
     tile_y: u32,
 ) -> Result<DecodedTile> {
     metadata::validate(metadata)?;
-    metadata
-        .blob_index(tile_x, tile_y)
-        .ok_or_else(|| Error::BadMetadata("tile coordinates out of range".into()))?;
+    let level = locate_tile(metadata, lod, tile_x, tile_y)?.0;
     if record.len() < TILE_HEADER_SIZE {
         return Err(Error::TooShort {
             needed: TILE_HEADER_SIZE,
@@ -279,12 +341,13 @@ pub fn decode_tile(
     let logical = metadata.logical_side();
     let x0 = (tile_x as u64) * (logical as u64);
     let y0 = (tile_y as u64) * (logical as u64);
-    let x1 = ((tile_x as u64 + 1) * (logical as u64)).min(metadata.grid_width as u64);
-    let y1 = ((tile_y as u64 + 1) * (logical as u64)).min(metadata.grid_height as u64);
+    let x1 = ((tile_x as u64 + 1) * (logical as u64)).min(level.grid_width as u64);
+    let y1 = ((tile_y as u64 + 1) * (logical as u64)).min(level.grid_height as u64);
     let valid_x = (x0 as u32)..(x1 as u32);
     let valid_y = (y0 as u32)..(y1 as u32);
 
     Ok(DecodedTile {
+        lod,
         tile_x,
         tile_y,
         stored_side: width,
@@ -295,6 +358,23 @@ pub fn decode_tile(
         max_height,
         pixels,
     })
+}
+
+/// Resolve a tile's level and blob index, rejecting a missing level or
+/// out-of-range coordinates.
+fn locate_tile(
+    metadata: &Metadata,
+    lod: u8,
+    tile_x: u32,
+    tile_y: u32,
+) -> Result<(LevelInfo, usize)> {
+    let level = metadata
+        .level(lod)
+        .ok_or_else(|| Error::BadMetadata(format!("LOD level {lod} is not stored")))?;
+    let index = metadata
+        .blob_index(lod, tile_x, tile_y)
+        .ok_or_else(|| Error::BadMetadata("tile coordinates out of range".into()))?;
+    Ok((level, index))
 }
 
 fn validate_options(options: &TileOptions) -> Result<()> {
@@ -552,34 +632,29 @@ impl<R: Read + Seek> TileReader<R> {
         &self.metadata
     }
 
-    /// Read and decode one tile, without reading any other tile payload.
-    pub fn read_tile(&mut self, tile_x: u32, tile_y: u32) -> Result<DecodedTile> {
-        let index = self
-            .metadata
-            .blob_index(tile_x, tile_y)
-            .ok_or_else(|| Error::BadMetadata("tile coordinates out of range".into()))?;
+    /// Read and decode tile `(tile_x, tile_y)` of level `lod`, without reading
+    /// any other tile payload.
+    pub fn read_tile(&mut self, lod: u8, tile_x: u32, tile_y: u32) -> Result<DecodedTile> {
+        let (_, index) = locate_tile(&self.metadata, lod, tile_x, tile_y)?;
         let blob = self
             .reader
             .open_blob(index, self.verify)
             .map_err(tape_err)?;
         let record = read_blob_stream(blob, max_tile_record_size())?;
-        decode_tile(&record, &self.metadata, tile_x, tile_y)
+        decode_tile(&record, &self.metadata, lod, tile_x, tile_y)
     }
 }
 
 impl<R: ReadAt> TileReader<R> {
     /// Positional variant of `read_tile`, usable concurrently through `&self`.
-    pub fn read_tile_at(&self, tile_x: u32, tile_y: u32) -> Result<DecodedTile> {
-        let index = self
-            .metadata
-            .blob_index(tile_x, tile_y)
-            .ok_or_else(|| Error::BadMetadata("tile coordinates out of range".into()))?;
+    pub fn read_tile_at(&self, lod: u8, tile_x: u32, tile_y: u32) -> Result<DecodedTile> {
+        let (_, index) = locate_tile(&self.metadata, lod, tile_x, tile_y)?;
         let blob = self
             .reader
             .open_blob_at(index, self.verify)
             .map_err(tape_err)?;
         let record = read_blob_stream(blob, max_tile_record_size())?;
-        decode_tile(&record, &self.metadata, tile_x, tile_y)
+        decode_tile(&record, &self.metadata, lod, tile_x, tile_y)
     }
 }
 
@@ -646,8 +721,8 @@ mod tests {
         let mut out = Vec::with_capacity(metadata.tile_count());
         for ty in 0..metadata.count_y {
             for tx in 0..metadata.count_x {
-                let idx = metadata.blob_index(tx, ty).unwrap();
-                out.push(decode_tile(&blobs[idx], &metadata, tx, ty).unwrap());
+                let idx = metadata.blob_index(0, tx, ty).unwrap();
+                out.push(decode_tile(&blobs[idx], &metadata, 0, tx, ty).unwrap());
             }
         }
         out
@@ -805,14 +880,285 @@ mod tests {
             vertical_scale: 2.5,
             horizontal_scale: 2.5,
             height_offset: 0.0,
+            lod_mask: 0b101,
         };
         let bytes = write_metadata(&m).unwrap();
         assert_eq!(bytes.len(), 48);
         assert_eq!(&bytes[0..4], &[0x4D, 0x54, 0x49, 0x4C]);
-        assert_eq!(bytes[4], 1); // metadata version
+        assert_eq!(bytes[4], 2); // metadata version
         assert_eq!(bytes[30], 0); // row-major layout
         assert_eq!(bytes[31], 0); // border
+        assert_eq!(&bytes[40..42], &0b101u16.to_le_bytes()); // lod_mask
+        assert!(bytes[42..48].iter().all(|&b| b == 0));
         assert_eq!(read_metadata(&bytes).unwrap(), m);
+    }
+
+    fn lod_metadata() -> Metadata {
+        Metadata {
+            count_x: 5, // ceil(250 / 60)
+            count_y: 2, // ceil(120 / 60)
+            stored_side: 64,
+            border: 4,
+            grid_width: 250,
+            grid_height: 120,
+            vertical_scale: 1.0,
+            horizontal_scale: 2.0,
+            height_offset: 0.0,
+            lod_mask: 0b10101,
+        }
+    }
+
+    #[test]
+    fn metadata_rejects_bad_lod_fields() {
+        let good = write_metadata(&lod_metadata()).unwrap();
+
+        let mut v1 = good.clone();
+        v1[4] = 1;
+        let err = read_metadata(&v1).unwrap_err();
+        assert!(matches!(err, Error::BadMetadata(ref s) if s.contains("version")));
+
+        let mut no_l0 = good.clone();
+        no_l0[40..42].copy_from_slice(&0b100u16.to_le_bytes());
+        assert!(read_metadata(&no_l0).is_err());
+
+        for i in 42..48 {
+            let mut reserved = good.clone();
+            reserved[i] = 1;
+            assert!(read_metadata(&reserved).is_err(), "reserved byte {i}");
+        }
+
+        let m = Metadata {
+            lod_mask: 0,
+            ..lod_metadata()
+        };
+        assert!(write_metadata(&m).is_err());
+    }
+
+    #[test]
+    fn level_geometry_and_blob_index() {
+        let m = lod_metadata();
+        let levels: Vec<LevelInfo> = m.levels().collect();
+        assert_eq!(
+            levels,
+            vec![
+                LevelInfo {
+                    lod: 0,
+                    factor: 1,
+                    grid_width: 250,
+                    grid_height: 120,
+                    count_x: 5,
+                    count_y: 2,
+                    first_blob: 1,
+                },
+                LevelInfo {
+                    lod: 2,
+                    factor: 4,
+                    grid_width: 63,
+                    grid_height: 30,
+                    count_x: 2,
+                    count_y: 1,
+                    first_blob: 11,
+                },
+                LevelInfo {
+                    lod: 4,
+                    factor: 16,
+                    grid_width: 16,
+                    grid_height: 8,
+                    count_x: 1,
+                    count_y: 1,
+                    first_blob: 13,
+                },
+            ]
+        );
+        assert_eq!(m.tile_count(), 13);
+        assert_eq!(m.level(1), None);
+        assert_eq!(m.level(16), None);
+        assert_eq!(m.blob_index(0, 4, 1), Some(10));
+        assert_eq!(m.blob_index(2, 0, 0), Some(11));
+        assert_eq!(m.blob_index(2, 1, 0), Some(12));
+        assert_eq!(m.blob_index(2, 2, 0), None);
+        assert_eq!(m.blob_index(4, 0, 0), Some(13));
+        assert_eq!(m.blob_index(1, 0, 0), None);
+        assert_eq!(levels[2].sample_spacing(&m), 32.0);
+    }
+
+    #[test]
+    fn invalid_lod_levels_rejected() {
+        use std::io::Cursor;
+
+        for lods in [vec![], vec![1], vec![0, 0], vec![0, 2, 1], vec![0, 16]] {
+            let opts = TileOptions {
+                stored_side: 16,
+                lod_levels: lods.clone(),
+                ..Default::default()
+            };
+            assert!(
+                TileWriter::new(Cursor::new(Vec::new()), 32, 32, opts).is_err(),
+                "{lods:?} should be rejected"
+            );
+        }
+    }
+
+    /// Encode every level of a logical grid by following `next_tile`, using
+    /// the public `decimate` / `extract_tile` helpers.
+    fn encode_lod_grid(data: &[u8], width: u32, height: u32, opts: &TileOptions) -> Vec<u8> {
+        use std::io::Cursor;
+
+        let mut writer =
+            TileWriter::new(Cursor::new(Vec::new()), width, height, opts.clone()).unwrap();
+        let mut current: Option<(u8, Vec<u8>, u32, u32)> = None;
+        while let Some((lod, tx, ty)) = writer.next_tile() {
+            if current.as_ref().is_none_or(|c| c.0 != lod) {
+                let (level, lw, lh) = crate::lod::decimate(data, width, height, lod).unwrap();
+                current = Some((lod, level, lw, lh));
+            }
+            let (_, level, lw, lh) = current.as_ref().unwrap();
+            let tile =
+                crate::lod::extract_tile(level, *lw, *lh, tx, ty, opts.stored_side, opts.border)
+                    .unwrap();
+            writer.add_tile(&tile).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn check_lod_roundtrip(opts: &TileOptions, tolerance: f32) {
+        use std::io::Cursor;
+
+        let (w, h) = (50u32, 30u32);
+        let data = make_grid(w, h);
+        let tape = encode_lod_grid(&data, w, h, opts);
+        let mut reader = TileReader::open(Cursor::new(tape), true).unwrap();
+        let meta = *reader.metadata();
+        let lods: Vec<u8> = meta.levels().map(|l| l.lod).collect();
+        assert_eq!(lods, opts.lod_levels);
+
+        let logical = meta.logical_side() as i64;
+        let left = (meta.border / 2) as i64;
+        for level in meta.levels() {
+            for ty in 0..level.count_y {
+                for tx in 0..level.count_x {
+                    let tile = reader.read_tile(level.lod, tx, ty).unwrap();
+                    assert_eq!((tile.lod, tile.tile_x, tile.tile_y), (level.lod, tx, ty));
+                    let x0 = tx * logical as u32;
+                    let y0 = ty * logical as u32;
+                    assert_eq!(
+                        tile.valid_x,
+                        x0..(x0 + logical as u32).min(level.grid_width)
+                    );
+                    assert_eq!(
+                        tile.valid_y,
+                        y0..(y0 + logical as u32).min(level.grid_height)
+                    );
+                    for sy in 0..tile.stored_side {
+                        for sx in 0..tile.stored_side {
+                            let gx = tx as i64 * logical + sx as i64 - left;
+                            let gy = ty as i64 * logical + sy as i64 - left;
+                            let got = local_float(&tile, sx, sy);
+                            if gx >= 0
+                                && gy >= 0
+                                && gx < level.grid_width as i64
+                                && gy < level.grid_height as i64
+                            {
+                                // Decimation: level sample == L0 sample on the 2^k lattice.
+                                let l0x = gx as u32 * level.factor;
+                                let l0y = gy as u32 * level.factor;
+                                let expected = (l0x + l0y) as f32 * 0.1;
+                                assert!(
+                                    (got - expected).abs() <= tolerance,
+                                    "lod {} tile ({tx},{ty}) local ({sx},{sy}): got {got}, expected {expected}",
+                                    level.lod
+                                );
+                            } else {
+                                assert!(got.is_nan(), "outside the level grid must be NaN");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let missing = (0..=MAX_LOD)
+            .find(|k| !opts.lod_levels.contains(k))
+            .unwrap();
+        assert!(reader.read_tile(missing, 0, 0).is_err());
+    }
+
+    #[test]
+    fn lod_raw_roundtrip() {
+        check_lod_roundtrip(
+            &TileOptions {
+                stored_side: 16,
+                compress_qtq: false,
+                file_compress: FileCompress::None,
+                lod_levels: vec![0, 1, 3],
+                ..Default::default()
+            },
+            0.0,
+        );
+    }
+
+    #[test]
+    fn lod_raw_bordered_roundtrip() {
+        check_lod_roundtrip(
+            &TileOptions {
+                stored_side: 16,
+                border: 4,
+                compress_qtq: false,
+                file_compress: FileCompress::None,
+                lod_levels: vec![0, 2, 5],
+                ..Default::default()
+            },
+            0.0,
+        );
+    }
+
+    #[test]
+    fn lod_qtq_zstd_bordered_roundtrip() {
+        check_lod_roundtrip(
+            &TileOptions {
+                stored_side: 16,
+                border: 2,
+                compress_qtq: true,
+                file_compress: FileCompress::Zstd,
+                accuracy: 0.05,
+                lod_levels: vec![0, 1, 2, 3, 4],
+                ..Default::default()
+            },
+            0.1,
+        );
+    }
+
+    #[test]
+    fn lod_writer_tile_count_enforced() {
+        use std::io::Cursor;
+
+        let opts = TileOptions {
+            stored_side: 16,
+            compress_qtq: false,
+            file_compress: FileCompress::None,
+            lod_levels: vec![0, 1],
+            ..Default::default()
+        };
+        let tile = vec![0u8; 16 * 16 * 4];
+        // 32x32 -> L0 2x2 tiles + L1 1x1 tile = 5 tiles.
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 32, 32, opts.clone()).unwrap();
+        assert_eq!(writer.metadata().tile_count(), 5);
+        let mut order = Vec::new();
+        while let Some(next) = writer.next_tile() {
+            order.push(next);
+            writer.add_tile(&tile).unwrap();
+        }
+        assert_eq!(
+            order,
+            vec![(0, 0, 0), (0, 1, 0), (0, 0, 1), (0, 1, 1), (1, 0, 0)]
+        );
+        assert!(writer.add_tile(&tile).is_err());
+        assert!(writer.finish().is_ok());
+
+        let mut short = TileWriter::new(Cursor::new(Vec::new()), 32, 32, opts).unwrap();
+        for _ in 0..4 {
+            short.add_tile(&tile).unwrap();
+        }
+        assert!(short.finish().is_err());
     }
 
     #[test]
@@ -827,6 +1173,7 @@ mod tests {
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
             height_offset: 0.0,
+            lod_mask: 1,
         };
         assert!(write_metadata(&m).is_err());
     }
@@ -879,6 +1226,7 @@ mod tests {
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
             height_offset: 0.0,
+            lod_levels: vec![0],
         };
         let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
@@ -971,6 +1319,7 @@ mod tests {
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
             height_offset: 0.0,
+            lod_mask: 1,
         };
         let record = {
             let mut r = Vec::new();
@@ -980,7 +1329,7 @@ mod tests {
             r.extend_from_slice(&0.0f32.to_le_bytes());
             r
         };
-        assert!(decode_tile(&record, &m, 0, 0).is_err());
+        assert!(decode_tile(&record, &m, 0, 0, 0).is_err());
     }
 
     #[test]
@@ -995,6 +1344,7 @@ mod tests {
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
             height_offset: 0.0,
+            lod_mask: 1,
         };
         let record = {
             let mut r = Vec::new();
@@ -1004,7 +1354,7 @@ mod tests {
             r.extend_from_slice(&0.0f32.to_le_bytes());
             r
         };
-        assert!(decode_tile(&record, &m, 0, 0).is_err());
+        assert!(decode_tile(&record, &m, 0, 0, 0).is_err());
     }
 
     #[test]
@@ -1025,7 +1375,7 @@ mod tests {
             (reader.metadata().count_x, reader.metadata().count_y),
             (3, 2)
         );
-        let tile = reader.read_tile(2, 1).unwrap();
+        let tile = reader.read_tile(0, 2, 1).unwrap();
         assert_eq!((tile.tile_x, tile.tile_y), (2, 1));
         assert_eq!(local_float(&tile, 0, 0), (32 + 16) as f32 * 0.1);
     }
@@ -1042,6 +1392,7 @@ mod tests {
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
             height_offset: 0.0,
+            lod_mask: 1,
         };
         let mut bytes = write_metadata(&m).unwrap();
         bytes.push(0);
@@ -1084,6 +1435,7 @@ mod tests {
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
             height_offset: 0.0,
+            lod_levels: vec![0],
         };
         let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
         let flags = u16::from_le_bytes([blobs[1][0], blobs[1][1]]);
@@ -1113,6 +1465,7 @@ mod tests {
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
             height_offset: 0.0,
+            lod_levels: vec![0],
         };
         let blobs = tape_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
@@ -1142,6 +1495,7 @@ mod tests {
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
             height_offset: 0.0,
+            lod_levels: vec![0],
         };
         let blobs = tape_blobs(&encode_grid(&data, 16, 16, &opts));
         let mut record = blobs[1].clone();
@@ -1149,7 +1503,7 @@ mod tests {
         assert_ne!(flags & FLAG_FLATTEN_OLS, 0);
         record[TILE_HEADER_SIZE] = 5; // devision 32, invalid for a 16-pixel tile
         let metadata = read_metadata(&blobs[0]).unwrap();
-        let err = decode_tile(&record, &metadata, 0, 0).unwrap_err();
+        let err = decode_tile(&record, &metadata, 0, 0, 0).unwrap_err();
         assert!(
             matches!(err, Error::BadFlatten(_)),
             "expected canonical-division validation, got {err:?}"
@@ -1171,7 +1525,7 @@ mod tests {
         let new_size = (record.len() - TILE_HEADER_SIZE) as u32;
         record[2..6].copy_from_slice(&new_size.to_le_bytes());
         let metadata = read_metadata(&blobs[0]).unwrap();
-        assert!(decode_tile(&record, &metadata, 0, 0).is_err());
+        assert!(decode_tile(&record, &metadata, 0, 0, 0).is_err());
     }
 
     #[test]
@@ -1187,7 +1541,7 @@ mod tests {
         let mut record = blobs[1].clone();
         record.push(0xAA);
         let metadata = read_metadata(&blobs[0]).unwrap();
-        let err = decode_tile(&record, &metadata, 0, 0).unwrap_err();
+        let err = decode_tile(&record, &metadata, 0, 0, 0).unwrap_err();
         assert!(matches!(err, Error::Compression(_)));
     }
 
@@ -1204,7 +1558,7 @@ mod tests {
         let mut record = blobs[1].clone();
         record[2..6].copy_from_slice(&u32::MAX.to_le_bytes());
         let metadata = read_metadata(&blobs[0]).unwrap();
-        assert!(decode_tile(&record, &metadata, 0, 0).is_err());
+        assert!(decode_tile(&record, &metadata, 0, 0, 0).is_err());
     }
 
     #[test]
@@ -1219,14 +1573,15 @@ mod tests {
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
             height_offset: 0.0,
+            lod_mask: 1,
         };
         assert_eq!(m.tile_count(), 1);
-        assert_eq!(m.blob_index(0, 0), Some(1));
-        assert_eq!(m.blob_index(1, 0), None);
-        assert!(decode_tile(&[], &m, 1, 0).is_err());
+        assert_eq!(m.blob_index(0, 0, 0), Some(1));
+        assert_eq!(m.blob_index(0, 1, 0), None);
+        assert!(decode_tile(&[], &m, 0, 1, 0).is_err());
         m.stored_side = 0;
         m.stored_side = 0;
-        assert!(decode_tile(&[], &m, 0, 0).is_err());
+        assert!(decode_tile(&[], &m, 0, 0, 0).is_err());
     }
 
     #[test]
@@ -1244,11 +1599,11 @@ mod tests {
         let tape = encode_grid(&data, w, h, &opts);
         let mut reader = TileReader::open(Cursor::new(tape), true).unwrap();
         assert_eq!(reader.metadata().count_x, 3);
-        let tile = reader.read_tile(2, 1).unwrap();
+        let tile = reader.read_tile(0, 2, 1).unwrap();
         assert_eq!((tile.tile_x, tile.tile_y), (2, 1));
-        let tile_at = reader.read_tile_at(0, 0).unwrap();
+        let tile_at = reader.read_tile_at(0, 0, 0).unwrap();
         assert_eq!((tile_at.tile_x, tile_at.tile_y), (0, 0));
-        assert!(reader.read_tile(3, 0).is_err());
+        assert!(reader.read_tile(0, 3, 0).is_err());
     }
 
     #[test]
@@ -1276,15 +1631,15 @@ mod tests {
 
         // Default open() verifies: the corrupted payload must be rejected.
         let mut verified = TileReader::open(Cursor::new(bytes.clone()), true).unwrap();
-        assert!(verified.read_tile(0, 0).is_err());
+        assert!(verified.read_tile(0, 0, 0).is_err());
 
         // Opt-in verify=false skips the check and decodes the raw body.
         let mut unchecked = TileReader::open(Cursor::new(bytes.clone()), false).unwrap();
-        assert!(unchecked.read_tile(0, 0).is_ok());
+        assert!(unchecked.read_tile(0, 0, 0).is_ok());
 
         // The positional variant honors the same flag.
         let unchecked_at = TileReader::open(Cursor::new(bytes), false).unwrap();
-        assert!(unchecked_at.read_tile_at(0, 0).is_ok());
+        assert!(unchecked_at.read_tile_at(0, 0, 0).is_ok());
     }
 
     #[test]
@@ -1314,7 +1669,7 @@ mod tests {
         let metadata = read_metadata(&blobs[0]).unwrap();
         assert_eq!((metadata.grid_width, metadata.grid_height), (16, 16));
         assert_eq!((metadata.count_x, metadata.count_y), (1, 1));
-        let tile = decode_tile(&blobs[1], &metadata, 0, 0).unwrap();
+        let tile = decode_tile(&blobs[1], &metadata, 0, 0, 0).unwrap();
         assert_eq!((tile.stored_side, tile.stored_side), (16, 16));
         for y in 0..16 {
             for x in 0..16 {
@@ -1342,6 +1697,7 @@ mod tests {
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
             height_offset: 0.0,
+            lod_mask: 1,
         };
         assert!(write_metadata(&m).is_err());
         assert!(
@@ -1417,6 +1773,7 @@ mod tests {
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
             height_offset: 0.0,
+            lod_levels: vec![0],
         };
         let blobs = tape_blobs(&encode_bordered_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
@@ -1464,6 +1821,7 @@ mod tests {
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
             height_offset: 0.0,
+            lod_mask: 1,
         };
         assert!(write_metadata(&m).is_err());
     }
