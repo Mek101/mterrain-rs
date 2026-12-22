@@ -71,8 +71,7 @@ impl LevelInfo {
     /// `[tx*logical, (tx+1)*logical)`, so its left/bottom edge sits at
     /// `tx * logical * sample_spacing`. A mesh built from a tile needs
     /// `logical + 1` samples per side to span those `logical` cells (the extra
-    /// sample is the shared edge, restored by
-    /// `decode(expand_two_plus_one = true)`).
+    /// sample is the shared edge of the neighbouring tile).
     pub fn sample_spacing(&self, metadata: &Metadata) -> f32 {
         let logical0 = metadata.stored_side - metadata.border as u32;
         metadata.horizontal_scale * (logical0 as f32 / self.logical as f32)

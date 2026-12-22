@@ -51,12 +51,6 @@ pub struct TileOptions {
     /// and not exceed `MAX_LOD`; each `k` must keep `stored_side >> k >=
     /// MIN_TILE_SIZE` and `stored_side >> k > border`.
     pub lod_levels: Vec<u8>,
-    /// Treat a `2^n + 1` width or height as a Godot-style map whose last
-    /// column/row duplicates its neighbour, and drop it: the metadata then
-    /// records `2^n`, and the caller must feed tiles of the trimmed map.
-    /// Applied per axis, so e.g. a 129-pixel-wide map of any height becomes
-    /// 128 wide. Set to `false` to keep every dimension as given.
-    pub trim_two_plus_one_edge: bool,
 }
 
 impl Default for TileOptions {
@@ -71,7 +65,6 @@ impl Default for TileOptions {
             horizontal_scale: 1.0,
             height_offset: 0.0,
             lod_levels: vec![0],
-            trim_two_plus_one_edge: true,
         }
     }
 }
@@ -181,22 +174,12 @@ pub struct TileWriter<W: std::io::Write + Seek> {
 }
 
 impl<W: std::io::Write + Seek> TileWriter<W> {
-    /// Applies the 2^n+1 trailing-edge trim to `width` / `height` if
-    /// `options.trim_two_plus_one_edge` is set, writes the metadata blob, and
-    /// returns a writer that must be fed exactly `metadata().all_tile_count()`
-    /// full tiles: every tile of each level in `options.lod_levels`, each one
-    /// exactly once.
+    /// Writes the metadata blob and returns a writer that must be fed exactly
+    /// `metadata().all_tile_count()` full tiles: every tile of each level in
+    /// `options.lod_levels`, each one exactly once.
     pub fn new(dst: W, width: u32, height: u32, options: TileOptions) -> Result<Self> {
         validate_options(&options)?;
         let lod_mask = options.lod_mask()?;
-        let (width, height) = if options.trim_two_plus_one_edge {
-            (
-                normalize_edge_dimension(width),
-                normalize_edge_dimension(height),
-            )
-        } else {
-            (width, height)
-        };
         if width == 0 || height == 0 {
             return Err(Error::BadDimensions { width, height });
         }
@@ -309,14 +292,6 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         }
 
         self.writer.finish().map_err(table_err)
-    }
-}
-
-fn normalize_edge_dimension(value: u32) -> u32 {
-    if value > 2 && (value - 1).is_power_of_two() {
-        value - 1
-    } else {
-        value
     }
 }
 
@@ -699,8 +674,6 @@ mod tests {
         use std::io::Cursor;
 
         let src_width = width;
-        let width = normalize_edge_dimension(width);
-        let height = normalize_edge_dimension(height);
         let tile = opts.stored_side;
         let mut writer =
             TileWriter::new(Cursor::new(Vec::new()), width, height, opts.clone()).unwrap();
@@ -738,8 +711,6 @@ mod tests {
         use std::io::Cursor;
 
         let src_width = width;
-        let width = normalize_edge_dimension(width);
-        let height = normalize_edge_dimension(height);
         let stored = opts.stored_side;
         let left = opts.border as u32 / 2;
         let logical = opts.logical_size();
@@ -1468,7 +1439,6 @@ mod tests {
             horizontal_scale: 1.0,
             height_offset: 0.0,
             lod_levels: vec![0],
-            trim_two_plus_one_edge: true,
         };
         let blobs = table_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
@@ -1678,7 +1648,6 @@ mod tests {
             horizontal_scale: 1.0,
             height_offset: 0.0,
             lod_levels: vec![0],
-            trim_two_plus_one_edge: true,
         };
         let blobs = table_blobs(&encode_grid(&data, w, h, &opts));
         let flags = u16::from_le_bytes([blobs[1][0], blobs[1][1]]);
@@ -1709,7 +1678,6 @@ mod tests {
             horizontal_scale: 1.0,
             height_offset: 0.0,
             lod_levels: vec![0],
-            trim_two_plus_one_edge: true,
         };
         let blobs = table_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
@@ -1740,7 +1708,6 @@ mod tests {
             horizontal_scale: 1.0,
             height_offset: 0.0,
             lod_levels: vec![0],
-            trim_two_plus_one_edge: true,
         };
         let blobs = table_blobs(&encode_grid(&data, 16, 16, &opts));
         let mut record = blobs[1].clone();
@@ -1888,48 +1855,11 @@ mod tests {
     }
 
     #[test]
-    fn tile_writer_normalizes_edges() {
-        use std::io::Cursor;
-
-        let data = make_grid(17, 17);
-        let opts = TileOptions {
-            stored_side: 16,
-            compress_qtq: false,
-            file_compress: FileCompress::None,
-            ..Default::default()
-        };
-        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 17, 17, opts).unwrap();
-
-        // Drop the trailing 2^n+1 edge column/row and feed one full 16x16 tile.
-        let mut tile_data = vec![0u8; 16 * 16 * 4];
-        for y in 0..16 {
-            let src = (y * 17) as usize * 4;
-            let dst = (y * 16) as usize * 4;
-            tile_data[dst..dst + 16 * 4].copy_from_slice(&data[src..src + 16 * 4]);
-        }
-        writer.add_tile_at(0, 0, 0, &tile_data).unwrap();
-        let table = writer.finish().unwrap().into_inner();
-
-        let blobs = table_blobs(&table);
-        let metadata = read_metadata(&blobs[0]).unwrap();
-        assert_eq!((metadata.grid_width, metadata.grid_height), (16, 16));
-        assert_eq!((metadata.count_x, metadata.count_y), (1, 1));
-        let tile = decode_tile(&blobs[1], &metadata, 0, 0, 0).unwrap();
-        assert_eq!((tile.stored_side, tile.stored_side), (16, 16));
-        for y in 0..16 {
-            for x in 0..16 {
-                assert_eq!(local_float(&tile, x, y), (x + y) as f32 * 0.1);
-            }
-        }
-    }
-
-    #[test]
-    fn tile_writer_keeps_edges_when_trim_disabled() {
+    fn tile_writer_keeps_edges_as_given() {
         use std::io::Cursor;
 
         let opts = TileOptions {
             stored_side: 16,
-            trim_two_plus_one_edge: false,
             ..Default::default()
         };
         let writer = TileWriter::new(Cursor::new(Vec::new()), 17, 129, opts).unwrap();
@@ -2059,7 +1989,6 @@ mod tests {
             horizontal_scale: 1.0,
             height_offset: 0.0,
             lod_levels: vec![0],
-            trim_two_plus_one_edge: true,
         };
         let blobs = table_blobs(&encode_bordered_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
