@@ -1,9 +1,15 @@
 //! QTQ (QuadTree Quantization) encoder and decoder for `FORMAT_RF` heightmaps.
 //!
-//! Direct port of `MResource::QuadTreeRF` from the upstream plugin.
+//! The bitstream is the one produced by `MResource::QuadTreeRF` in the
+//! upstream plugin, and the decoder is a direct port of it. The encoder is
+//! not a direct port: it writes the same format but quantizes against the
+//! block range *as the decoder reconstructs it*, rounding to the nearest
+//! level. That keeps every decoded sample within `accuracy` of its input
+//! (up to f32 rounding) with no systematic bias, where the upstream encoder
+//! truncates and can exceed `accuracy` while biasing heights downward.
 
 use crate::format::{MIN_BLOCK_SIZE, QTQ_HEADER_SIZE};
-use crate::header::{read_f32, read_u16, write_f32, write_u16};
+use crate::header::{read_f32, read_u16, write_f32};
 use crate::{Error, Result};
 
 // Data encodings (stored in meta bits 3..1).
@@ -31,11 +37,27 @@ const HU4_MAX: u32 = 14;
 const HU8_MAX: u32 = 254;
 const HU16_MAX: u32 = 65534;
 
+/// Below this root height range the decoder ignores every block's min/max
+/// header and decodes non-FLOAT blocks at the root minimum.
+const DH_MAIN_COLLAPSE: f64 = 0.00001;
+
 const FLOAT_HOLE: f32 = f32::NAN;
 
 #[inline]
 fn is_hole(v: f32) -> bool {
     v.is_nan()
+}
+
+/// Validate a QTQ accuracy (maximum absolute height error). `0` requests
+/// lossless output.
+pub(crate) fn validate_accuracy(accuracy: f32) -> Result<()> {
+    if accuracy.is_finite() && accuracy >= 0.0 {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "accuracy must be finite and >= 0, got {accuracy}"
+        )))
+    }
 }
 
 /// Inclusive pixel region within the square window.
@@ -61,123 +83,222 @@ impl PxRegion {
         self.right - self.left + 1
     }
 
-    fn pixel_amount(&self) -> u32 {
-        self.width() * self.width()
+    fn pixel_amount(&self) -> u64 {
+        u64::from(self.width()) * u64::from(self.width())
+    }
+
+    /// The four children in bitstream order (NE, NW, SE, SW in upstream
+    /// naming), or `None` if the region is too small to split.
+    fn quadrants(&self) -> Option<[PxRegion; 4]> {
+        let bw = (self.right - self.left) / 2;
+        if bw == 0 {
+            return None;
+        }
+        let (l, r, t, b) = (self.left, self.right, self.top, self.bottom);
+        Some([
+            PxRegion {
+                left: l,
+                right: l + bw,
+                top: t,
+                bottom: t + bw,
+            },
+            PxRegion {
+                left: l + bw + 1,
+                right: r,
+                top: t,
+                bottom: t + bw,
+            },
+            PxRegion {
+                left: l,
+                right: l + bw,
+                top: t + bw + 1,
+                bottom: b,
+            },
+            PxRegion {
+                left: l + bw + 1,
+                right: r,
+                top: t + bw + 1,
+                bottom: b,
+            },
+        ])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encoder
+// ---------------------------------------------------------------------------
+
+/// Encoder state shared by every node: the input, the root header the
+/// decoder will see, and the accuracy target.
+struct EncCtx<'a> {
+    data: &'a [f32],
+    window_width: u32,
+    accuracy: f64,
+    root_min: f32,
+    h_encoding: u8,
+    /// `root_max - root_min`, computed exactly as the decoder does.
+    dh_main: f64,
+    /// The root range is below `DH_MAIN_COLLAPSE` and within accuracy: every
+    /// block decodes at the root minimum and its min/max byte is ignored.
+    collapsed: bool,
+    /// The root range is below `DH_MAIN_COLLAPSE` but above accuracy: the
+    /// decoder cannot represent any quantized block, so only FLOAT and
+    /// ONLY_HOLE leaves are emitted (lossless).
+    float_only: bool,
+}
+
+impl EncCtx<'_> {
+    fn pixels(&self, r: PxRegion) -> impl Iterator<Item = f32> + '_ {
+        let w = self.window_width;
+        (r.top..=r.bottom)
+            .flat_map(move |y| (r.left..=r.right).map(move |x| self.data[(x + y * w) as usize]))
+    }
+
+    /// Number of levels of the root min/max grid for the current h_encoding.
+    fn grid_max(&self) -> u32 {
+        match self.h_encoding {
+            H_ENCODE_U4 => U4_MAX,
+            H_ENCODE_U8 => U8_MAX,
+            H_ENCODE_U16 => U16_MAX,
+            _ => unreachable!("grid_max on a FLOAT h_encoding"),
+        }
+    }
+
+    /// Height of root-grid level `q`, bit-identical to the decoder.
+    fn grid_value(&self, q: u32) -> f32 {
+        let step = self.dh_main / f64::from(self.grid_max());
+        (f64::from(self.root_min) + f64::from(q) * step) as f32
+    }
+
+    fn grid_position(&self, v: f32) -> f64 {
+        let step = self.dh_main / f64::from(self.grid_max());
+        (f64::from(v) - f64::from(self.root_min)) / step
+    }
+
+    /// Decoded block range `(qmin, qmax, min', max')` covering `[min, max]`.
+    fn block_range(&self, min: f32, max: f32) -> (u32, u32, f32, f32) {
+        if self.collapsed {
+            return (0, 0, self.root_min, self.root_min);
+        }
+        if self.h_encoding == H_ENCODE_FLOAT {
+            return (0, 0, min, max);
+        }
+        let m = self.grid_max();
+        let clamp = |p: f64| p.clamp(0.0, f64::from(m)) as u32;
+        let mut qmin = clamp(self.grid_position(min).floor());
+        while qmin > 0 && self.grid_value(qmin) > min {
+            qmin -= 1;
+        }
+        let mut qmax = clamp(self.grid_position(max).ceil()).max(qmin);
+        while qmax < m && self.grid_value(qmax) < max {
+            qmax += 1;
+        }
+        (qmin, qmax, self.grid_value(qmin), self.grid_value(qmax))
+    }
+
+    /// The single value a FLAT block decodes to, as `(header q, value)`.
+    fn flat_value(&self, min: f32, max: f32) -> (u32, f32) {
+        if self.collapsed {
+            return (0, self.root_min);
+        }
+        let mid = (f64::from(min) + f64::from(max)) * 0.5;
+        if self.h_encoding == H_ENCODE_FLOAT {
+            return (0, mid as f32);
+        }
+        let m = self.grid_max();
+        let step = self.dh_main / f64::from(m);
+        let q = ((mid - f64::from(self.root_min)) / step)
+            .round()
+            .clamp(0.0, f64::from(m)) as u32;
+        (q, self.grid_value(q))
+    }
+}
+
+/// Data step for a block, bit-identical to the decoder.
+fn data_step(dec_min: f32, dec_max: f32, levels: u32) -> f64 {
+    f64::from((dec_max - dec_min) / levels as f32)
+}
+
+/// How a leaf block is stored.
+#[derive(Debug, Clone, Copy)]
+struct Leaf {
+    data_encoding: u8,
+    /// Min/max header as root-grid levels (U4/U8/U16 h_encoding).
+    qmin: u32,
+    qmax: u32,
+    /// Block min/max as the decoder reconstructs them.
+    dec_min: f32,
+    dec_max: f32,
+    size: u64,
+}
+
+impl Leaf {
+    fn simple(data_encoding: u8, size: u64) -> Self {
+        Self {
+            data_encoding,
+            qmin: 0,
+            qmax: 0,
+            dec_min: 0.0,
+            dec_max: 0.0,
+            size,
+        }
     }
 }
 
 /// A quadtree node used during encoding.
-struct EncNode<'a> {
+struct EncNode {
     region: PxRegion,
-    data: &'a [f32],
-    window_width: u32,
     depth: u8,
-    h_encoding: u8,
-    data_encoding: u8,
-    accuracy: f32,
-    min_height: f32,
-    max_height: f32,
+    /// Non-hole min/max (NaN if the region is all holes).
+    min: f32,
+    max: f32,
     has_hole: bool,
-    children: Option<Box<[EncNode<'a>; 4]>>, // NE, NW, SE, SW
+    leaf: Leaf,
+    children: Option<Box<[EncNode; 4]>>,
 }
 
-impl<'a> EncNode<'a> {
-    fn new(
-        region: PxRegion,
-        data: &'a [f32],
-        window_width: u32,
-        accuracy: f32,
-        depth: u8,
-        h_encoding: u8,
-    ) -> Self {
+impl EncNode {
+    /// Build the full tree down to `MIN_BLOCK_SIZE` leaves, computing min/max
+    /// bottom-up.
+    fn build(ctx: &EncCtx, region: PxRegion, depth: u8) -> Self {
         let mut node = Self {
             region,
-            data,
-            window_width,
             depth,
-            h_encoding,
-            data_encoding: 255,
-            accuracy,
-            min_height: 0.0,
-            max_height: 0.0,
+            min: f32::NAN,
+            max: f32::NAN,
             has_hole: false,
+            leaf: Leaf::simple(DATA_ENCODE_ONLY_HOLE, 1),
             children: None,
         };
-        node.update_min_max();
-        node
-    }
-
-    fn update_min_max(&mut self) {
-        let r = self.region;
-        let first = self.data[(r.left + r.top * self.window_width) as usize];
-        self.min_height = first;
-        self.max_height = first;
-        for y in r.top..=r.bottom {
-            for x in r.left..=r.right {
-                let v = self.data[(x + y * self.window_width) as usize];
+        let split = if region.width() > MIN_BLOCK_SIZE {
+            region.quadrants()
+        } else {
+            None
+        };
+        if let Some(quads) = split {
+            let children = Box::new(quads.map(|r| Self::build(ctx, r, depth + 1)));
+            for c in children.iter() {
+                // f32::min/max ignore a NaN operand.
+                node.min = node.min.min(c.min);
+                node.max = node.max.max(c.max);
+                node.has_hole |= c.has_hole;
+            }
+            node.children = Some(children);
+        } else {
+            for v in ctx.pixels(region) {
                 if is_hole(v) {
-                    self.has_hole = true;
-                    continue;
-                }
-                if is_hole(self.max_height) || v > self.max_height {
-                    self.max_height = v;
-                }
-                if is_hole(self.min_height) || v < self.min_height {
-                    self.min_height = v;
+                    node.has_hole = true;
+                } else {
+                    node.min = node.min.min(v);
+                    node.max = node.max.max(v);
                 }
             }
         }
+        node
     }
 
-    fn divide_upto_leaf(&mut self) {
-        if self.region.width() <= MIN_BLOCK_SIZE {
-            return;
-        }
-        let r = self.region;
-        let bw = (r.right - r.left) / 2;
-        let ne = PxRegion {
-            left: r.left,
-            right: r.left + bw,
-            top: r.top,
-            bottom: r.top + bw,
-        };
-        let nw = PxRegion {
-            left: r.left + bw + 1,
-            right: r.right,
-            top: r.top,
-            bottom: r.top + bw,
-        };
-        let se = PxRegion {
-            left: r.left,
-            right: r.left + bw,
-            top: r.top + bw + 1,
-            bottom: r.bottom,
-        };
-        let sw = PxRegion {
-            left: r.left + bw + 1,
-            right: r.right,
-            top: r.top + bw + 1,
-            bottom: r.bottom,
-        };
-        let d = self.depth + 1;
-        let h = self.h_encoding;
-        let w = self.window_width;
-        let a = self.accuracy;
-        let data = self.data;
-        let mut children = Box::new([
-            EncNode::new(ne, data, w, a, d, h),
-            EncNode::new(nw, data, w, a, d, h),
-            EncNode::new(se, data, w, a, d, h),
-            EncNode::new(sw, data, w, a, d, h),
-        ]);
-        for c in children.iter_mut() {
-            c.divide_upto_leaf();
-        }
-        self.children = Some(children);
-    }
-
-    fn flat_head_size(&self) -> u32 {
-        1 + match self.h_encoding {
+    fn flat_head_size(h_encoding: u8) -> u64 {
+        1 + match h_encoding {
             H_ENCODE_U4 | H_ENCODE_U8 => 1,
             H_ENCODE_U16 => 2,
             H_ENCODE_FLOAT => 4,
@@ -185,8 +306,8 @@ impl<'a> EncNode<'a> {
         }
     }
 
-    fn block_head_size(&self) -> u32 {
-        1 + match self.h_encoding {
+    fn block_head_size(h_encoding: u8) -> u64 {
+        1 + match h_encoding {
             H_ENCODE_U4 => 1,
             H_ENCODE_U8 => 2,
             H_ENCODE_U16 => 4,
@@ -195,250 +316,185 @@ impl<'a> EncNode<'a> {
         }
     }
 
-    /// Returns the optimal size for this node without dividing, and sets
-    /// `data_encoding` accordingly.
-    fn optimal_non_divide_size(&mut self) -> u32 {
-        if is_hole(self.min_height) || is_hole(self.max_height) {
-            self.data_encoding = DATA_ENCODE_ONLY_HOLE;
-            return 1;
-        }
-        let dh = (self.max_height - self.min_height) as f64;
-        if dh < self.accuracy as f64 && !self.has_hole {
-            self.data_encoding = DATA_ENCODE_FLAT;
-            return self.flat_head_size();
-        }
-        let mut size = self.block_head_size();
+    /// Choose the smallest leaf encoding whose worst-case error is within
+    /// accuracy.
+    fn plan_leaf(&self, ctx: &EncCtx) -> Leaf {
         let px = self.region.pixel_amount();
-        let acc = self.accuracy as f64;
-        if px.is_multiple_of(4) {
-            let max = if self.has_hole { HU2_MAX } else { U2_MAX };
-            if dh / max as f64 <= acc {
-                self.data_encoding = DATA_ENCODE_U2;
-                return size + px / 4;
+        if is_hole(self.min) {
+            return Leaf::simple(DATA_ENCODE_ONLY_HOLE, 1);
+        }
+        let float = Leaf::simple(DATA_ENCODE_FLOAT, 1 + px * 4);
+        if ctx.float_only {
+            return float;
+        }
+
+        let (min, max) = (self.min, self.max);
+        if !self.has_hole {
+            let (q, fv) = ctx.flat_value(min, max);
+            let err = (f64::from(max) - f64::from(fv)).max(f64::from(fv) - f64::from(min));
+            if err <= ctx.accuracy {
+                return Leaf {
+                    data_encoding: DATA_ENCODE_FLAT,
+                    qmin: q,
+                    qmax: q,
+                    dec_min: fv,
+                    dec_max: fv,
+                    size: Self::flat_head_size(ctx.h_encoding),
+                };
             }
         }
-        if px.is_multiple_of(2) {
-            let max = if self.has_hole { HU4_MAX } else { U4_MAX };
-            if dh / max as f64 <= acc {
-                self.data_encoding = DATA_ENCODE_U4;
-                return size + px / 2;
+
+        let (qmin, qmax, dec_min, dec_max) = ctx.block_range(min, max);
+        let head = Self::block_head_size(ctx.h_encoding);
+        // (encoding, levels without holes, levels with holes, pixels per byte
+        // as num/den)
+        let candidates = [
+            (DATA_ENCODE_U2, U2_MAX, HU2_MAX, 1, 4),
+            (DATA_ENCODE_U4, U4_MAX, HU4_MAX, 1, 2),
+            (DATA_ENCODE_U8, U8_MAX, HU8_MAX, 1, 1),
+            (DATA_ENCODE_U16, U16_MAX, HU16_MAX, 2, 1),
+        ];
+        for (encoding, full, holed, num, den) in candidates {
+            if !px.is_multiple_of(den) {
+                continue;
+            }
+            let levels = if self.has_hole { holed } else { full };
+            // Round-to-nearest: worst-case error is half a step.
+            if data_step(dec_min, dec_max, levels) * 0.5 <= ctx.accuracy {
+                return Leaf {
+                    data_encoding: encoding,
+                    qmin,
+                    qmax,
+                    dec_min,
+                    dec_max,
+                    size: head + px * num / den,
+                };
             }
         }
-        let max = if self.has_hole { HU8_MAX } else { U8_MAX };
-        if dh / max as f64 <= acc {
-            self.data_encoding = DATA_ENCODE_U8;
-            return size + px;
-        }
-        let max = if self.has_hole { HU16_MAX } else { U16_MAX };
-        if dh / max as f64 <= acc {
-            self.data_encoding = DATA_ENCODE_U16;
-            return size + px * 2;
-        }
-        self.data_encoding = DATA_ENCODE_FLOAT;
-        size = 1 + px * 4;
-        size
+        float
     }
 
     /// Returns the optimal size, dividing children if that is smaller.
-    fn optimal_size(&mut self) -> u32 {
-        let size = self.optimal_non_divide_size();
+    fn optimal_size(&mut self, ctx: &EncCtx) -> u64 {
+        self.leaf = self.plan_leaf(ctx);
         if let Some(children) = &mut self.children {
-            let mut div_size = 0u32;
-            for c in children.iter_mut() {
-                div_size += c.optimal_size();
-            }
-            if div_size < size {
+            let div_size: u64 = children.iter_mut().map(|c| c.optimal_size(ctx)).sum();
+            if div_size < self.leaf.size {
                 return div_size;
             }
         }
         // Not dividing; drop children.
         self.children = None;
-        size
+        self.leaf.size
     }
 
-    fn save(&self, out: &mut Vec<u8>, root_min: f32, root_max: f32) {
+    fn save(&self, ctx: &EncCtx, out: &mut Vec<u8>) {
         if let Some(children) = &self.children {
             for c in children.iter() {
-                c.save(out, root_min, root_max);
+                c.save(ctx, out);
             }
             return;
         }
-        let meta = (self.depth << 4) | (self.data_encoding << 1) | (self.has_hole as u8);
+        let leaf = self.leaf;
+        let meta = (self.depth << 4) | (leaf.data_encoding << 1) | u8::from(self.has_hole);
         out.push(meta);
-        self.encode_min_max(out, root_min, root_max);
-        match self.data_encoding {
-            DATA_ENCODE_FLOAT => self.encode_data_float(out),
-            DATA_ENCODE_FLAT | DATA_ENCODE_ONLY_HOLE => {}
-            DATA_ENCODE_U2 => self.encode_data_u2(out),
-            DATA_ENCODE_U4 => self.encode_data_u4(out),
-            DATA_ENCODE_U8 => self.encode_data_u8(out),
-            DATA_ENCODE_U16 => self.encode_data_u16(out),
+        self.encode_min_max(ctx, out);
+        let (full, holed) = match leaf.data_encoding {
+            DATA_ENCODE_FLOAT => {
+                for v in ctx.pixels(self.region) {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                return;
+            }
+            DATA_ENCODE_FLAT | DATA_ENCODE_ONLY_HOLE => return,
+            DATA_ENCODE_U2 => (U2_MAX, HU2_MAX),
+            DATA_ENCODE_U4 => (U4_MAX, HU4_MAX),
+            DATA_ENCODE_U8 => (U8_MAX, HU8_MAX),
+            DATA_ENCODE_U16 => (U16_MAX, HU16_MAX),
             _ => unreachable!(),
+        };
+        let levels = if self.has_hole { holed } else { full };
+        let step = data_step(leaf.dec_min, leaf.dec_max, levels);
+        let quantize = |v: f32| -> u32 {
+            if is_hole(v) {
+                full // all-ones sentinel
+            } else if step > 0.0 {
+                ((f64::from(v) - f64::from(leaf.dec_min)) / step)
+                    .round()
+                    .clamp(0.0, f64::from(levels)) as u32
+            } else {
+                0
+            }
+        };
+        let values = ctx.pixels(self.region).map(quantize);
+        match leaf.data_encoding {
+            DATA_ENCODE_U2 | DATA_ENCODE_U4 => {
+                let bits = if leaf.data_encoding == DATA_ENCODE_U2 {
+                    2
+                } else {
+                    4
+                };
+                let per_byte = 8 / bits;
+                let mut byte = 0u8;
+                let mut n = 0;
+                for q in values {
+                    byte |= (q as u8) << (n * bits);
+                    n += 1;
+                    if n == per_byte {
+                        out.push(byte);
+                        byte = 0;
+                        n = 0;
+                    }
+                }
+            }
+            DATA_ENCODE_U8 => out.extend(values.map(|q| q as u8)),
+            _ => {
+                for q in values {
+                    out.extend_from_slice(&(q as u16).to_le_bytes());
+                }
+            }
         }
     }
 
-    fn encode_min_max(&self, out: &mut Vec<u8>, root_min: f32, root_max: f32) {
-        if self.data_encoding == DATA_ENCODE_FLOAT || self.data_encoding == DATA_ENCODE_ONLY_HOLE {
+    fn encode_min_max(&self, ctx: &EncCtx, out: &mut Vec<u8>) {
+        let leaf = self.leaf;
+        if leaf.data_encoding == DATA_ENCODE_FLOAT || leaf.data_encoding == DATA_ENCODE_ONLY_HOLE {
             return;
         }
-        let main_min = root_min as f64;
-        let dh_main = (root_max - root_min) as f64;
-        match self.h_encoding {
-            H_ENCODE_U4 => {
-                let (mut min4, mut max4) = (0u8, 0u8);
-                if dh_main > 0.0000001 {
-                    let step = dh_main / U4_MAX as f64;
-                    let fmin = ((self.min_height as f64 - main_min) / step) as f32;
-                    let fmax = ((self.max_height as f64 - main_min) / step) as f32;
-                    min4 = fmin.min(U4_MAX as f32) as u8;
-                    max4 = fmax.min(U4_MAX as f32) as u8;
-                }
-                out.push(min4 | (max4 << 4));
-            }
+        let flat = leaf.data_encoding == DATA_ENCODE_FLAT;
+        match ctx.h_encoding {
+            // Always one byte; for FLAT both nibbles hold the same level.
+            H_ENCODE_U4 => out.push(leaf.qmin as u8 | ((leaf.qmax as u8) << 4)),
             H_ENCODE_U8 => {
-                let step = dh_main / U8_MAX as f64;
-                let fmin = ((self.min_height as f64 - main_min) / step) as f32;
-                let fmax = ((self.max_height as f64 - main_min) / step) as f32;
-                out.push(fmin.min(U8_MAX as f32) as u8);
-                if self.data_encoding != DATA_ENCODE_FLAT {
-                    out.push(fmax.min(U8_MAX as f32) as u8);
+                out.push(leaf.qmin as u8);
+                if !flat {
+                    out.push(leaf.qmax as u8);
                 }
             }
             H_ENCODE_U16 => {
-                let step = dh_main / U16_MAX as f64;
-                let fmin = ((self.min_height as f64 - main_min) / step) as f32;
-                let fmax = ((self.max_height as f64 - main_min) / step) as f32;
-                let min16 = fmin.min(U16_MAX as f32) as u16;
-                let max16 = fmax.min(U16_MAX as f32) as u16;
-                let mut buf = [0u8; 2];
-                write_u16(&mut buf, 0, min16);
-                out.extend_from_slice(&buf);
-                if self.data_encoding != DATA_ENCODE_FLAT {
-                    write_u16(&mut buf, 0, max16);
-                    out.extend_from_slice(&buf);
+                out.extend_from_slice(&(leaf.qmin as u16).to_le_bytes());
+                if !flat {
+                    out.extend_from_slice(&(leaf.qmax as u16).to_le_bytes());
                 }
             }
             H_ENCODE_FLOAT => {
-                let mut buf = [0u8; 4];
-                write_f32(&mut buf, 0, self.min_height);
-                out.extend_from_slice(&buf);
-                if self.data_encoding != DATA_ENCODE_FLAT {
-                    write_f32(&mut buf, 0, self.max_height);
-                    out.extend_from_slice(&buf);
+                out.extend_from_slice(&leaf.dec_min.to_le_bytes());
+                if !flat {
+                    out.extend_from_slice(&leaf.dec_max.to_le_bytes());
                 }
             }
             _ => unreachable!(),
-        }
-    }
-
-    fn encode_data_u2(&self, out: &mut Vec<u8>) {
-        let dh = (self.max_height - self.min_height) as f64;
-        let maxu2 = if self.has_hole { HU2_MAX } else { U2_MAX };
-        let step = dh / maxu2 as f64;
-        let r = self.region;
-        let mut vals = [0u8; 4];
-        let mut vi = 0;
-        for y in r.top..=r.bottom {
-            for x in r.left..=r.right {
-                let v = self.data[(x + y * self.window_width) as usize];
-                let val = (v - self.min_height) as f64;
-                vals[vi] = if is_hole(val as f32) {
-                    U2_MAX as u8
-                } else {
-                    ((val / step) as u8).min(maxu2 as u8)
-                };
-                vi += 1;
-                if vi == 4 {
-                    vi = 0;
-                    out.push(vals[0] | (vals[1] << 2) | (vals[2] << 4) | (vals[3] << 6));
-                }
-            }
-        }
-    }
-
-    fn encode_data_u4(&self, out: &mut Vec<u8>) {
-        let dh = (self.max_height - self.min_height) as f64;
-        let maxu4 = if self.has_hole { HU4_MAX } else { U4_MAX };
-        let step = dh / maxu4 as f64;
-        let r = self.region;
-        let mut vals = [0u8; 2];
-        let mut vi = 0;
-        for y in r.top..=r.bottom {
-            for x in r.left..=r.right {
-                let v = self.data[(x + y * self.window_width) as usize];
-                let val = (v - self.min_height) as f64;
-                vals[vi] = if is_hole(val as f32) {
-                    U4_MAX as u8
-                } else {
-                    ((val / step) as u8).min(maxu4 as u8)
-                };
-                vi += 1;
-                if vi == 2 {
-                    vi = 0;
-                    out.push(vals[0] | (vals[1] << 4));
-                }
-            }
-        }
-    }
-
-    fn encode_data_u8(&self, out: &mut Vec<u8>) {
-        let dh = (self.max_height - self.min_height) as f64;
-        let maxu8 = if self.has_hole { HU8_MAX } else { U8_MAX } as f64;
-        let step = dh / maxu8;
-        let r = self.region;
-        for y in r.top..=r.bottom {
-            for x in r.left..=r.right {
-                let v = self.data[(x + y * self.window_width) as usize];
-                // Check for holes before min(): Rust's f64::min returns the
-                // non-NaN operand, unlike C++ std::min which propagates NaN.
-                let sval = if v.is_nan() {
-                    u8::MAX
-                } else {
-                    let val = ((v - self.min_height) as f64 / step).min(maxu8);
-                    (val as u8).min(U8_MAX as u8)
-                };
-                out.push(sval);
-            }
-        }
-    }
-
-    fn encode_data_u16(&self, out: &mut Vec<u8>) {
-        let dh = (self.max_height - self.min_height) as f64;
-        let maxu16 = if self.has_hole { HU16_MAX } else { U16_MAX } as f64;
-        let step = dh / maxu16;
-        let r = self.region;
-        let mut buf = [0u8; 2];
-        for y in r.top..=r.bottom {
-            for x in r.left..=r.right {
-                let v = self.data[(x + y * self.window_width) as usize];
-                let sval = if v.is_nan() {
-                    u16::MAX
-                } else {
-                    let val = ((v - self.min_height) as f64 / step).min(maxu16);
-                    (val as u16).min(U16_MAX as u16)
-                };
-                write_u16(&mut buf, 0, sval);
-                out.extend_from_slice(&buf);
-            }
-        }
-    }
-
-    fn encode_data_float(&self, out: &mut Vec<u8>) {
-        let r = self.region;
-        let mut buf = [0u8; 4];
-        for y in r.top..=r.bottom {
-            for x in r.left..=r.right {
-                let v = self.data[(x + y * self.window_width) as usize];
-                write_f32(&mut buf, 0, v);
-                out.extend_from_slice(&buf);
-            }
         }
     }
 }
 
 /// Compress raw f32 heightmap data with QTQ. `data` must be `width*width`
 /// floats. Returns the QTQ payload (9-byte header + quadtree bytes).
+///
+/// Every decoded non-hole sample is within `accuracy` of its input, up to
+/// f32 rounding of the reconstruction; `accuracy = 0` is lossless.
 pub fn compress_qtq(data: &[f32], width: u32, accuracy: f32) -> Result<Vec<u8>> {
+    validate_accuracy(accuracy)?;
     if width < 2 || !width.is_power_of_two() {
         return Err(Error::BadWidth(width));
     }
@@ -451,34 +507,53 @@ pub fn compress_qtq(data: &[f32], width: u32, accuracy: f32) -> Result<Vec<u8>> 
             got: data.len(),
         });
     }
-    let region = PxRegion::new(width);
-    let mut root = EncNode::new(region, data, width, accuracy, 0, 255);
-    // Choose h_encoding at the root.
-    let dh = (root.max_height - root.min_height) as f64;
-    root.h_encoding = if dh / U4_MAX as f64 <= accuracy as f64 {
-        H_ENCODE_U4
-    } else if dh / U8_MAX as f64 <= accuracy as f64 {
-        H_ENCODE_U8
-    } else if dh / U16_MAX as f64 <= accuracy as f64 {
-        H_ENCODE_U16
-    } else {
-        H_ENCODE_FLOAT
+    let mut ctx = EncCtx {
+        data,
+        window_width: width,
+        accuracy: f64::from(accuracy),
+        root_min: 0.0,
+        h_encoding: H_ENCODE_FLOAT,
+        dh_main: 0.0,
+        collapsed: false,
+        float_only: false,
     };
-    let root_min = root.min_height;
-    let root_max = root.max_height;
+    let mut root = EncNode::build(&ctx, PxRegion::new(width), 0);
+    let (root_min, root_max) = (root.min, root.max);
+    // Mirror the decoder: it subtracts in f32 before widening.
+    let dh_main = f64::from(root_max - root_min);
+    let acc = ctx.accuracy;
+    // NaN (all holes) fails every comparison and falls through to FLOAT.
+    let (h_encoding, collapsed, float_only) = if dh_main < DH_MAIN_COLLAPSE {
+        if dh_main <= acc {
+            (H_ENCODE_U4, true, false)
+        } else {
+            (H_ENCODE_FLOAT, false, true)
+        }
+    } else if dh_main / f64::from(U4_MAX) <= acc {
+        (H_ENCODE_U4, false, false)
+    } else if dh_main / f64::from(U8_MAX) <= acc {
+        (H_ENCODE_U8, false, false)
+    } else if dh_main / f64::from(U16_MAX) <= acc {
+        (H_ENCODE_U16, false, false)
+    } else {
+        (H_ENCODE_FLOAT, false, false)
+    };
+    ctx.root_min = root_min;
+    ctx.h_encoding = h_encoding;
+    ctx.dh_main = dh_main;
+    ctx.collapsed = collapsed;
+    ctx.float_only = float_only;
 
-    let mut out = Vec::new();
-    // QTQ header.
+    let size = root.optimal_size(&ctx);
+    let mut out = Vec::with_capacity(QTQ_HEADER_SIZE + size as usize);
     let mut buf = [0u8; 4];
     write_f32(&mut buf, 0, root_min);
     out.extend_from_slice(&buf);
     write_f32(&mut buf, 0, root_max);
     out.extend_from_slice(&buf);
-    out.push(root.h_encoding);
-
-    root.divide_upto_leaf();
-    let _size = root.optimal_size();
-    root.save(&mut out, root_min, root_max);
+    out.push(h_encoding);
+    root.save(&ctx, &mut out);
+    debug_assert_eq!(out.len() as u64, QTQ_HEADER_SIZE as u64 + size);
     Ok(out)
 }
 
@@ -543,37 +618,10 @@ impl DecNode {
             return Ok(());
         }
         // Divide.
-        let r = self.region;
-        let bw = (r.right - r.left) / 2;
-        if bw == 0 {
-            return Err(Error::BadQtq("branch width is zero".into()));
-        }
-        let regions = [
-            PxRegion {
-                left: r.left,
-                right: r.left + bw,
-                top: r.top,
-                bottom: r.top + bw,
-            },
-            PxRegion {
-                left: r.left + bw + 1,
-                right: r.right,
-                top: r.top,
-                bottom: r.top + bw,
-            },
-            PxRegion {
-                left: r.left,
-                right: r.left + bw,
-                top: r.top + bw + 1,
-                bottom: r.bottom,
-            },
-            PxRegion {
-                left: r.left + bw + 1,
-                right: r.right,
-                top: r.top + bw + 1,
-                bottom: r.bottom,
-            },
-        ];
+        let regions = self
+            .region
+            .quadrants()
+            .ok_or_else(|| Error::BadQtq("branch width is zero".into()))?;
         let d = self.depth + 1;
         let h = self.h_encoding;
         for reg in regions {
@@ -595,7 +643,7 @@ impl DecNode {
         }
         let main_min = root_min as f64;
         let dh_main = (root_max - root_min) as f64;
-        if dh_main < 0.00001 {
+        if dh_main < DH_MAIN_COLLAPSE {
             self.min_height = root_min;
             self.max_height = root_min;
             *pos += 1; // H_ENCODE_U4 single byte
@@ -905,7 +953,7 @@ mod tests {
         let compressed = compress_qtq(&data, width, 0.02).unwrap();
         let decompressed = decompress_qtq(&compressed, width).unwrap();
         for (a, b) in data.iter().zip(decompressed.iter()) {
-            assert!((a - b).abs() < 0.1, "expected {a}, got {b}");
+            assert!((a - b).abs() <= 0.02 + 1e-5, "expected {a}, got {b}");
         }
     }
 
@@ -941,7 +989,7 @@ mod tests {
         let compressed = compress_qtq(&data, width, 0.5).unwrap();
         let decompressed = decompress_qtq(&compressed, width).unwrap();
         for (a, b) in data.iter().zip(decompressed.iter()) {
-            assert!((a - b).abs() < 1.0, "expected {a}, got {b}");
+            assert!((a - b).abs() <= 0.5 + 0.1, "expected {a}, got {b}");
         }
     }
 }

@@ -9,9 +9,7 @@ use crate::{Error, Result};
 pub fn compress(data: &[u8], method: FileCompress) -> Result<Vec<u8>> {
     match method {
         FileCompress::None => Ok(data.to_vec()),
-        FileCompress::Zstd => {
-            zstd::encode_all(data, 3).map_err(|e| Error::Compression(e.to_string()))
-        }
+        FileCompress::Zstd => Ok(zstd::encode_all(data, 3)?),
     }
 }
 
@@ -31,15 +29,11 @@ pub fn decompress_limited(data: &[u8], method: FileCompress, max_size: usize) ->
             if frame_size != data.len() {
                 return Err(Error::Compression("trailing bytes after Zstd frame".into()));
             }
-            let decoder = zstd::stream::read::Decoder::new(data)
-                .map_err(|e| Error::Compression(e.to_string()))?
-                .single_frame();
+            let decoder = zstd::stream::read::Decoder::new(data)?.single_frame();
             let limit = (max_size as u64).saturating_add(1);
             let mut limited = decoder.take(limit);
             let mut out = Vec::with_capacity(max_size.min(64 * 1024));
-            limited
-                .read_to_end(&mut out)
-                .map_err(|e| Error::Compression(e.to_string()))?;
+            limited.read_to_end(&mut out)?;
             if out.len() > max_size {
                 return Err(Error::Compression(format!(
                     "Zstd output exceeds declared size {max_size}"

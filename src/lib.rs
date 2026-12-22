@@ -5,7 +5,11 @@
 //! surrounding Godot `.res` text wrapper.
 //!
 //! It also provides a tiled heightmap container with LOD levels
-//! (`TileWriter` / `TileReader`); see the README for the layout.
+//! ([`TileWriter`] / [`TileReader`]); see [`TileWriter`] for the layout.
+//!
+//! Heightmaps are quantized with QTQ: every decoded sample is within the
+//! requested `accuracy` of its input (up to f32 rounding), and the output
+//! stays decodable by the upstream Godot plugin.
 
 mod compress;
 mod decode;
@@ -14,6 +18,7 @@ mod flatten;
 mod format;
 mod half;
 mod header;
+mod heightmap;
 mod image;
 mod lod;
 mod metadata;
@@ -21,18 +26,18 @@ mod qtq;
 mod tiles;
 
 pub use decode::{DecodedImage, decode};
-pub use encode::{EncodeOptions, encode, encode_heightmap};
+pub use encode::{EncodeOptions, encode, encode_heightmap, encode_heightmap_f32};
 pub use format::{Compress, FileCompress, Format, MAX_LOD, MAX_TILE_SIZE, MIN_TILE_SIZE};
-pub use lod::{
-    extract_tile, pad, resample, resample_tile, resample_tile_from, resample_tile_window,
-    tile_source_bounds,
-};
+pub use lod::{GridWindow, TileGeometry, extract_tile, pad, resample};
+#[allow(deprecated)]
+pub use lod::{resample_tile, resample_tile_from, resample_tile_window, tile_source_bounds};
 pub use metadata::{LevelInfo, Metadata, read_metadata, write_metadata};
 pub use tiles::{DecodedTile, TileOptions, TileReader, TileWriter, decode_tile};
 
 use thiserror::Error;
 
-/// Errors produced while encoding or decoding an MResource payload.
+/// Errors produced while encoding or decoding an MResource payload or a
+/// tiled table.
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("payload too short: need at least {needed} bytes, got {got}")]
@@ -45,6 +50,8 @@ pub enum Error {
     BadFormat(u8),
     #[error("invalid width: {0}")]
     BadWidth(u32),
+    #[error("invalid dimensions: {width}x{height}")]
+    BadDimensions { width: u32, height: u32 },
     #[error("invalid data length: expected {expected} bytes, got {got}")]
     BadDataLength { expected: usize, got: usize },
     #[error("invalid flag combination: {0}")]
@@ -57,8 +64,17 @@ pub enum Error {
     NonFiniteHeight(String),
     #[error("invalid tile metadata: {0}")]
     BadMetadata(String),
+    /// An option or function argument supplied by the caller is invalid.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    /// [`TileWriter`] was given more tiles than the table holds, or `finish`
+    /// was called before every tile was written.
+    #[error("tile writer misuse: {0}")]
+    WriterState(String),
     #[error("blob-table error: {0}")]
-    Table(String),
+    Table(#[from] blob_table::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("compression error: {0}")]
     Compression(String),
     #[error("image codec error: {0}")]

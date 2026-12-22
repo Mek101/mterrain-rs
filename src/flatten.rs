@@ -52,14 +52,10 @@ fn get_sumx(n: u64) -> u64 {
     (n * (n + 1) / 2) * (n + 1)
 }
 
+/// Sum of `i * j` over `0..n x 0..n`: `(n(n-1)/2)^2`.
 fn get_sumxy(n: u64) -> u64 {
-    let mut sum = 0u64;
-    for i in 0..n {
-        for j in 0..n {
-            sum += i * j;
-        }
-    }
-    sum
+    let s = n * (n - 1) / 2;
+    s * s
 }
 
 fn get_sumx2(n: u64) -> u64 {
@@ -106,7 +102,7 @@ pub fn flatten_ols(data: &mut [f32], width: u32, devision: u16) -> Result<Vec<u8
     let mut out = Vec::with_capacity(
         1 + (devision as usize) * (devision as usize) * FLATTEN_SECTION_HEADER_SIZE,
     );
-    let devision_log2 = (devision as f32).log2() as u8;
+    let devision_log2 = devision.trailing_zeros() as u8;
     if devision_log2 == 0 || devision_log2 > 15 {
         return Err(Error::BadFlatten(format!(
             "devision_log2 {devision_log2} out of range"

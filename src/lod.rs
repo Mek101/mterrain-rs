@@ -9,14 +9,26 @@
 //! the unique logical core `stored_side >> k - border`. Coarse samples no
 //! longer sit on the level-0 lattice, so the consumer must stitch seams
 //! between LOD levels.
+//!
+//! With a non-zero border the level-`k` scale `logical0 / logical_k` is not
+//! exactly `2^k` (e.g. `60 / 28` for a 64-pixel tile with a 4-pixel border).
+//!
+//! The box filter skips NaN holes and a coarse sample is a hole only when its
+//! whole footprint is, so holes shrink (and small ones vanish) at coarser
+//! levels.
+//!
+//! [`TileGeometry`] resamples one tile at a time with bounded memory and
+//! matches the `pad` → `resample` → `extract_tile` path up to floating-point
+//! rounding.
 
+use crate::metadata::Metadata;
 use crate::{Error, Result};
 
 fn expected_len(width: u32, height: u32) -> Result<usize> {
     (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| Error::BadMetadata("grid byte length overflow".into()))
+        .ok_or_else(|| Error::InvalidArgument("grid byte length overflow".into()))
 }
 
 /// Box (area-average) resample a little-endian f32 grid from
@@ -34,9 +46,8 @@ pub fn resample(
     dst_width: u32,
     dst_height: u32,
 ) -> Result<Vec<u8>> {
-    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
-        return Err(Error::BadWidth(0));
-    }
+    check_dimensions(src_width, src_height)?;
+    check_dimensions(dst_width, dst_height)?;
     let expected = expected_len(src_width, src_height)?;
     if data.len() != expected {
         return Err(Error::BadDataLength {
@@ -107,11 +118,9 @@ pub fn pad(
     dst_width: u32,
     dst_height: u32,
 ) -> Result<Vec<u8>> {
-    if src_width == 0 || src_height == 0 {
-        return Err(Error::BadWidth(0));
-    }
+    check_dimensions(src_width, src_height)?;
     if dst_width < src_width || dst_height < src_height {
-        return Err(Error::BadMetadata(format!(
+        return Err(Error::InvalidArgument(format!(
             "pad target {dst_width}x{dst_height} is smaller than source {src_width}x{src_height}"
         )));
     }
@@ -155,14 +164,14 @@ fn tile_window_params(
     lod: u8,
 ) -> Result<TileWindow> {
     if stored_side0 == 0 || border as u32 >= stored_side0 {
-        return Err(Error::BadMetadata(format!(
+        return Err(Error::InvalidArgument(format!(
             "border {border} must be smaller than stored size {stored_side0}"
         )));
     }
 
     let stored = stored_side0 >> lod;
     if stored == 0 || border as u32 >= stored {
-        return Err(Error::BadMetadata(format!(
+        return Err(Error::InvalidArgument(format!(
             "lod {lod} leaves an empty tile (stored {stored} px, border {border})"
         )));
     }
@@ -239,16 +248,214 @@ fn resample_tile_core(
     Ok(out)
 }
 
-/// Resample a single stored tile from a per-sample height reader, without ever
-/// materializing a full level-0 grid.
-///
-/// `sample(x, y)` is called only for in-bounds level-0 coordinates
-/// (`0 <= x < level0_width`, `0 <= y < level0_height`) and returns the height
-/// (NaN = hole). This is the most flexible, memory-bounded entry point: a
-/// baker can decode its native source on the fly instead of building an f32
-/// grid.
+/// Tile layout shared by every LOD level of a table: the level-0 stored tile
+/// side and the constant halo border. Level `k` stores tiles of
+/// `stored_side0 >> k` pixels with a logical core of
+/// `(stored_side0 >> k) - border`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileGeometry {
+    /// Level-0 stored tile side, including the halo border.
+    pub stored_side0: u32,
+    /// Total halo border in pixels across each axis.
+    pub border: u8,
+}
+
+/// A caller-extracted rectangle of the level-0 grid, as little-endian f32.
+#[derive(Debug, Clone, Copy)]
+pub struct GridWindow<'a> {
+    /// `width * height * 4` bytes of little-endian f32 (NaN = hole).
+    pub data: &'a [u8],
+    /// Level-0 x of the window's top-left sample (may be negative for a halo
+    /// beyond the map).
+    pub x0: i64,
+    /// Level-0 y of the window's top-left sample (may be negative).
+    pub y0: i64,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl TileGeometry {
+    pub const fn new(stored_side0: u32, border: u8) -> Self {
+        Self {
+            stored_side0,
+            border,
+        }
+    }
+
+    /// The geometry recorded in a table's metadata.
+    pub const fn from_metadata(metadata: &Metadata) -> Self {
+        Self::new(metadata.stored_side, metadata.border)
+    }
+
+    /// Integer level-0 source sample range `[x0, x1) x [y0, y1)` (unclipped)
+    /// that tile `(tx, ty)` of level `lod` reads, for extracting a minimal
+    /// window before [`TileGeometry::resample_tile_window`].
+    pub fn source_bounds(&self, tx: u32, ty: u32, lod: u8) -> Result<(i64, i64, i64, i64)> {
+        let w = tile_window_params(tx, ty, self.stored_side0, self.border, lod)?;
+        let side = f64::from(w.stored);
+
+        Ok((
+            w.src_x0.floor() as i64,
+            (w.src_x0 + side * w.s).ceil() as i64,
+            w.src_y0.floor() as i64,
+            (w.src_y0 + side * w.s).ceil() as i64,
+        ))
+    }
+
+    /// Resample stored tile `(tx, ty)` of level `lod` from a per-sample
+    /// height reader, without ever materializing a full level-0 grid.
+    ///
+    /// `sample(x, y)` is called only for in-bounds level-0 coordinates
+    /// (`0 <= x < level0_width`, `0 <= y < level0_height`) and returns the
+    /// height (NaN = hole). This is the most flexible, memory-bounded entry
+    /// point: a baker can decode its native source on the fly instead of
+    /// building an f32 grid.
+    pub fn resample_tile_from(
+        &self,
+        mut sample: impl FnMut(usize, usize) -> f32,
+        level0_width: u32,
+        level0_height: u32,
+        tx: u32,
+        ty: u32,
+        lod: u8,
+    ) -> Result<Vec<u8>> {
+        check_dimensions(level0_width, level0_height)?;
+        let w = i64::from(level0_width);
+        let h = i64::from(level0_height);
+        resample_tile_core(
+            |x, y| {
+                if x < 0 || y < 0 || x >= w || y >= h {
+                    f32::NAN
+                } else {
+                    sample(x as usize, y as usize)
+                }
+            },
+            tx,
+            ty,
+            self.stored_side0,
+            self.border,
+            lod,
+        )
+    }
+
+    /// Resample stored tile `(tx, ty)` of level `lod` from a contiguous
+    /// little-endian f32 level-0 grid.
+    ///
+    /// Equivalent to `extract_tile(resample(pad(level0), â€¦), â€¦)`. Prefer
+    /// [`TileGeometry::resample_tile_from`] or
+    /// [`TileGeometry::resample_tile_window`] when the full level-0 grid is
+    /// too large to keep in memory.
+    pub fn resample_tile(
+        &self,
+        data: &[u8],
+        level0_width: u32,
+        level0_height: u32,
+        tx: u32,
+        ty: u32,
+        lod: u8,
+    ) -> Result<Vec<u8>> {
+        check_dimensions(level0_width, level0_height)?;
+        let expected = expected_len(level0_width, level0_height)?;
+        if data.len() != expected {
+            return Err(Error::BadDataLength {
+                expected,
+                got: data.len(),
+            });
+        }
+        let stride = level0_width as usize;
+        self.resample_tile_from(
+            |x, y| read_f32_le(data, y * stride + x),
+            level0_width,
+            level0_height,
+            tx,
+            ty,
+            lod,
+        )
+    }
+
+    /// Resample stored tile `(tx, ty)` of level `lod` from a caller-extracted
+    /// window of the level-0 grid.
+    ///
+    /// The window must cover the range returned by
+    /// [`TileGeometry::source_bounds`], with NaN in the cells outside the
+    /// map. Samples outside the window are treated as NaN.
+    pub fn resample_tile_window(
+        &self,
+        window: GridWindow<'_>,
+        tx: u32,
+        ty: u32,
+        lod: u8,
+    ) -> Result<Vec<u8>> {
+        let expected = expected_len(window.width, window.height)?;
+        if window.data.len() != expected {
+            return Err(Error::BadDataLength {
+                expected,
+                got: window.data.len(),
+            });
+        }
+
+        let ww = i64::from(window.width);
+        let wh = i64::from(window.height);
+        let stride = window.width as usize;
+        resample_tile_core(
+            |x, y| {
+                let wx = x - window.x0;
+                let wy = y - window.y0;
+                if wx < 0 || wy < 0 || wx >= ww || wy >= wh {
+                    return f32::NAN;
+                }
+                read_f32_le(window.data, wy as usize * stride + wx as usize)
+            },
+            tx,
+            ty,
+            self.stored_side0,
+            self.border,
+            lod,
+        )
+    }
+
+    /// Cut stored tile `(tx, ty)` of level `lod` out of that level's grid;
+    /// see [`extract_tile`].
+    pub fn extract_tile(
+        &self,
+        level_data: &[u8],
+        level_width: u32,
+        level_height: u32,
+        tx: u32,
+        ty: u32,
+        lod: u8,
+    ) -> Result<Vec<u8>> {
+        let stored_side = self.stored_side0.checked_shr(u32::from(lod)).unwrap_or(0);
+        extract_tile(
+            level_data,
+            level_width,
+            level_height,
+            tx,
+            ty,
+            stored_side,
+            self.border,
+        )
+    }
+}
+
+fn check_dimensions(width: u32, height: u32) -> Result<()> {
+    if width == 0 || height == 0 {
+        return Err(Error::BadDimensions { width, height });
+    }
+    Ok(())
+}
+
+#[inline]
+fn read_f32_le(data: &[u8], index: usize) -> f32 {
+    let i = index * 4;
+    f32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]])
+}
+
+/// Deprecated: use [`TileGeometry::resample_tile_from`].
+#[deprecated(since = "0.2.0", note = "use `TileGeometry::resample_tile_from`")]
+#[allow(clippy::too_many_arguments)]
 pub fn resample_tile_from(
-    mut sample: impl FnMut(usize, usize) -> f32,
+    sample: impl FnMut(usize, usize) -> f32,
     level0_width: u32,
     level0_height: u32,
     tx: u32,
@@ -257,35 +464,19 @@ pub fn resample_tile_from(
     border: u8,
     lod: u8,
 ) -> Result<Vec<u8>> {
-    if level0_width == 0 || level0_height == 0 {
-        return Err(Error::BadWidth(0));
-    }
-
-    let w = level0_width as i64;
-    let h = level0_height as i64;
-    resample_tile_core(
-        |x, y| {
-            if x < 0 || y < 0 || x >= w || y >= h {
-                f32::NAN
-            } else {
-                sample(x as usize, y as usize)
-            }
-        },
+    TileGeometry::new(stored_side0, border).resample_tile_from(
+        sample,
+        level0_width,
+        level0_height,
         tx,
         ty,
-        stored_side0,
-        border,
         lod,
     )
 }
 
-/// Resample a single stored tile from a contiguous little-endian f32 level-0
-/// grid.
-///
-/// Equivalent to `extract_tile(resample(pad(level0), …), tx, ty,
-/// stored_side0 >> lod, border)`. Prefer `resample_tile_from` or
-/// `resample_tile_window` when the full level-0 grid is too large to keep in
-/// memory.
+/// Deprecated: use [`TileGeometry::resample_tile`].
+#[deprecated(since = "0.2.0", note = "use `TileGeometry::resample_tile`")]
+#[allow(clippy::too_many_arguments)]
 pub fn resample_tile(
     data: &[u8],
     level0_width: u32,
@@ -296,40 +487,18 @@ pub fn resample_tile(
     border: u8,
     lod: u8,
 ) -> Result<Vec<u8>> {
-    if level0_width == 0 || level0_height == 0 {
-        return Err(Error::BadWidth(0));
-    }
-
-    let expected = expected_len(level0_width, level0_height)?;
-    if data.len() != expected {
-        return Err(Error::BadDataLength {
-            expected,
-            got: data.len(),
-        });
-    }
-
-    let w = level0_width as i64;
-    let h = level0_height as i64;
-    let stride = level0_width as usize;
-    resample_tile_core(
-        |x, y| {
-            if x < 0 || y < 0 || x >= w || y >= h {
-                return f32::NAN;
-            }
-            let idx = (y as usize * stride + x as usize) * 4;
-            f32::from_le_bytes([data[idx], data[idx + 1], data[idx + 2], data[idx + 3]])
-        },
+    TileGeometry::new(stored_side0, border).resample_tile(
+        data,
+        level0_width,
+        level0_height,
         tx,
         ty,
-        stored_side0,
-        border,
         lod,
     )
 }
 
-/// Integer level-0 source sample range `[x0, x1) x [y0, y1)` (unclipped) that
-/// a tile's box filter reads, for extracting a minimal window before
-/// `resample_tile_window`.
+/// Deprecated: use [`TileGeometry::source_bounds`].
+#[deprecated(since = "0.2.0", note = "use `TileGeometry::source_bounds`")]
 pub fn tile_source_bounds(
     tx: u32,
     ty: u32,
@@ -337,24 +506,12 @@ pub fn tile_source_bounds(
     border: u8,
     lod: u8,
 ) -> Result<(i64, i64, i64, i64)> {
-    let w = tile_window_params(tx, ty, stored_side0, border, lod)?;
-    let side = w.stored as f64;
-
-    Ok((
-        w.src_x0.floor() as i64,
-        (w.src_x0 + side * w.s).ceil() as i64,
-        w.src_y0.floor() as i64,
-        (w.src_y0 + side * w.s).ceil() as i64,
-    ))
+    TileGeometry::new(stored_side0, border).source_bounds(tx, ty, lod)
 }
 
-/// Resample a single stored tile from a caller-extracted window of the level-0
-/// grid.
-///
-/// `window_x0` / `window_y0` are the level-0 coordinates of the window's
-/// top-left sample (they may be negative for a halo beyond the map); the
-/// window must cover the range returned by `tile_source_bounds`, with NaN in
-/// the cells outside the map. Samples outside the window are treated as NaN.
+/// Deprecated: use [`TileGeometry::resample_tile_window`].
+#[deprecated(since = "0.2.0", note = "use `TileGeometry::resample_tile_window`")]
+#[allow(clippy::too_many_arguments)]
 pub fn resample_tile_window(
     window: &[u8],
     window_x0: i64,
@@ -367,36 +524,16 @@ pub fn resample_tile_window(
     border: u8,
     lod: u8,
 ) -> Result<Vec<u8>> {
-    let expected = expected_len(window_width, window_height)?;
-    if window.len() != expected {
-        return Err(Error::BadDataLength {
-            expected,
-            got: window.len(),
-        });
-    }
-
-    let ww = window_width as i64;
-    let wh = window_height as i64;
-    let stride = window_width as usize;
-    resample_tile_core(
-        |x, y| {
-            let wx = x - window_x0;
-            let wy = y - window_y0;
-            if wx < 0 || wy < 0 || wx >= ww || wy >= wh {
-                return f32::NAN;
-            }
-            let idx = (wy as usize * stride + wx as usize) * 4;
-            f32::from_le_bytes([
-                window[idx],
-                window[idx + 1],
-                window[idx + 2],
-                window[idx + 3],
-            ])
+    TileGeometry::new(stored_side0, border).resample_tile_window(
+        GridWindow {
+            data: window,
+            x0: window_x0,
+            y0: window_y0,
+            width: window_width,
+            height: window_height,
         },
         tx,
         ty,
-        stored_side0,
-        border,
         lod,
     )
 }
@@ -419,7 +556,7 @@ pub fn extract_tile(
     border: u8,
 ) -> Result<Vec<u8>> {
     if stored_side == 0 || border as u32 >= stored_side {
-        return Err(Error::BadMetadata(format!(
+        return Err(Error::InvalidArgument(format!(
             "border {border} must be smaller than stored size {stored_side}"
         )));
     }
@@ -637,8 +774,9 @@ mod tests {
             for ty in 0..count_y {
                 for tx in 0..count_x {
                     let from_global = extract_tile(&level, gw, gh, tx, ty, stored, border).unwrap();
-                    let from_tile =
-                        resample_tile(&data, w, h, tx, ty, stored0, border, lod).unwrap();
+                    let from_tile = TileGeometry::new(stored0, border)
+                        .resample_tile(&data, w, h, tx, ty, lod)
+                        .unwrap();
                     assert_eq!(from_global.len(), from_tile.len());
                     for i in (0..from_global.len()).step_by(4) {
                         let a = f32::from_le_bytes(from_global[i..i + 4].try_into().unwrap());
@@ -663,38 +801,32 @@ mod tests {
         let logical0 = stored0 - border as u32;
         let count_x = w.div_ceil(logical0);
         let count_y = h.div_ceil(logical0);
+        let geom = TileGeometry::new(stored0, border);
 
         for lod in 0..=2u8 {
             for ty in 0..count_y {
                 for tx in 0..count_x {
-                    let full = resample_tile(&data, w, h, tx, ty, stored0, border, lod).unwrap();
-                    let from_closure = resample_tile_from(
-                        |x, y| at(&data, w, x as u32, y as u32),
-                        w,
-                        h,
-                        tx,
-                        ty,
-                        stored0,
-                        border,
-                        lod,
-                    )
-                    .unwrap();
-                    let (x0, x1, y0, y1) =
-                        tile_source_bounds(tx, ty, stored0, border, lod).unwrap();
+                    let full = geom.resample_tile(&data, w, h, tx, ty, lod).unwrap();
+                    let from_closure = geom
+                        .resample_tile_from(
+                            |x, y| at(&data, w, x as u32, y as u32),
+                            w,
+                            h,
+                            tx,
+                            ty,
+                            lod,
+                        )
+                        .unwrap();
+                    let (x0, x1, y0, y1) = geom.source_bounds(tx, ty, lod).unwrap();
                     let win = window_at(&data, w, h, x0, y0, x1, y1);
-                    let from_window = resample_tile_window(
-                        &win,
+                    let window = GridWindow {
+                        data: &win,
                         x0,
                         y0,
-                        (x1 - x0) as u32,
-                        (y1 - y0) as u32,
-                        tx,
-                        ty,
-                        stored0,
-                        border,
-                        lod,
-                    )
-                    .unwrap();
+                        width: (x1 - x0) as u32,
+                        height: (y1 - y0) as u32,
+                    };
+                    let from_window = geom.resample_tile_window(window, tx, ty, lod).unwrap();
                     assert_eq!(
                         full, from_closure,
                         "lod {lod} tile ({tx},{ty}) closure mismatch"
@@ -706,6 +838,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_wrappers_match_tile_geometry() {
+        let (w, h) = (100u32, 80u32);
+        let data = grid(w, h);
+        let geom = TileGeometry::new(64, 4);
+        for lod in 0..=2u8 {
+            let full = geom.resample_tile(&data, w, h, 1, 1, lod).unwrap();
+            assert_eq!(resample_tile(&data, w, h, 1, 1, 64, 4, lod).unwrap(), full);
+            let (x0, x1, y0, y1) = tile_source_bounds(1, 1, 64, 4, lod).unwrap();
+            assert_eq!((x0, x1, y0, y1), geom.source_bounds(1, 1, lod).unwrap());
+            let win = window_at(&data, w, h, x0, y0, x1, y1);
+            let ww = (x1 - x0) as u32;
+            let wh = (y1 - y0) as u32;
+            assert_eq!(
+                resample_tile_window(&win, x0, y0, ww, wh, 1, 1, 64, 4, lod).unwrap(),
+                full
+            );
+            assert_eq!(
+                resample_tile_from(
+                    |x, y| at(&data, w, x as u32, y as u32),
+                    w,
+                    h,
+                    1,
+                    1,
+                    64,
+                    4,
+                    lod
+                )
+                .unwrap(),
+                full
+            );
+        }
+    }
+
+    #[test]
+    fn geometry_extract_tile_matches_free_function() {
+        let (w, h) = (40u32, 30u32);
+        let data = grid(w, h);
+        let geom = TileGeometry::new(32, 4);
+        assert_eq!(
+            geom.extract_tile(&data, w, h, 1, 0, 1).unwrap(),
+            extract_tile(&data, w, h, 1, 0, 16, 4).unwrap()
+        );
     }
 
     #[test]

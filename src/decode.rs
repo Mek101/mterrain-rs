@@ -1,11 +1,10 @@
 //! Top-level decoding of an MResource payload.
 
 use crate::compress;
-use crate::flatten;
 use crate::format::*;
 use crate::header::Header;
+use crate::heightmap;
 use crate::image;
-use crate::qtq;
 use crate::{Error, Result};
 
 /// A decoded MResource image.
@@ -23,18 +22,19 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
-    /// Interpret the pixels as f32 values (only valid for `Format::Rf`).
-    pub fn as_f32_slice(&self) -> Result<Vec<f32>> {
+    /// Copy the pixels out as f32 values (only valid for `Format::Rf`).
+    pub fn to_f32_vec(&self) -> Result<Vec<f32>> {
         if self.format != Format::Rf {
             return Err(Error::Unsupported("not a FORMAT_RF image".into()));
         }
-        Ok(self
-            .pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect())
+        heightmap::from_le_bytes(&self.pixels)
+    }
+
+    /// Deprecated name of [`DecodedImage::to_f32_vec`]; it returns a copy,
+    /// not a slice.
+    #[deprecated(since = "0.2.0", note = "renamed to `to_f32_vec`")]
+    pub fn as_f32_slice(&self) -> Result<Vec<f32>> {
+        self.to_f32_vec()
     }
 }
 
@@ -47,7 +47,7 @@ pub fn decode(payload: &[u8], expand_two_plus_one: bool) -> Result<DecodedImage>
     let header = Header::parse(payload)?;
     header.validate()?;
     let body = &payload[header.header_size()..];
-    let file_compress = FileCompress::from_flags(header.flags)?;
+    let file_compress = FileCompress::from_flags(header.flags);
     let declared = header.data_size_before_file_compress as usize;
     let data = compress::decompress_limited(body, file_compress, declared)?;
     if data.len() != declared {
@@ -95,56 +95,9 @@ pub fn decode(payload: &[u8], expand_two_plus_one: bool) -> Result<DecodedImage>
 }
 
 fn decode_heightmap(header: &Header, data: &[u8]) -> Result<Vec<u8>> {
-    let width = header.width;
-    let pixel_size = 4usize;
-    let out_size = (width * width) as usize * pixel_size;
-
-    if header.flags & FLAG_COMPRESSION_QTQ == 0 {
-        // Raw f32 data.
-        if data.len() != out_size {
-            return Err(Error::BadDataLength {
-                expected: out_size,
-                got: data.len(),
-            });
-        }
-        return Ok(data.to_vec());
-    }
-
-    let mut pos = 0usize;
-    let mut floats = if header.flags & FLAG_FLATTEN_OLS != 0 {
-        // Read FLATTEN header.
-        if data.is_empty() {
-            return Err(Error::BadFlatten("empty data".into()));
-        }
-        let devision_log2 = data[0];
-        if devision_log2 == 0 || devision_log2 > 15 {
-            return Err(Error::BadFlatten(format!(
-                "devision_log2 {devision_log2} out of range"
-            )));
-        }
-        let devision = 1u32 << devision_log2;
-        let flatten_size =
-            1 + (devision as usize) * (devision as usize) * FLATTEN_SECTION_HEADER_SIZE;
-        if data.len() < flatten_size {
-            return Err(Error::BadFlatten("FLATTEN header too short".into()));
-        }
-        let flatten_header = &data[..flatten_size];
-        pos = flatten_size;
-        let qtq_data = qtq::decompress_qtq(&data[pos..], width)?;
-        let mut floats = qtq_data;
-        flatten::unflatten_ols(&mut floats, width, flatten_header)?;
-        floats
-    } else {
-        qtq::decompress_qtq(&data[pos..], width)?
-    };
-
-    let mut out = Vec::with_capacity(out_size);
-    for v in floats.drain(..) {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    Ok(out)
+    let floats = heightmap::decode_body(data, header.width, header.flags)?;
+    Ok(heightmap::to_le_bytes(&floats))
 }
-
 /// Duplicate the trailing edge column/row, matching Godot's
 /// `add_empty_pixels_to_right_bottom`.
 fn add_empty_pixels_to_right_bottom(data: &[u8], pixel_size: usize, width: u32) -> Result<Vec<u8>> {
