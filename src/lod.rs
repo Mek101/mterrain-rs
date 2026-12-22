@@ -39,6 +39,9 @@ fn expected_len(width: u32, height: u32) -> Result<usize> {
 /// contains only holes is NaN. Pass the level-0 grid (already normalized, as
 /// `TileWriter` does with `2^n + 1` inputs) so the source dimensions match the
 /// table metadata.
+///
+/// Parallelism: levels are independent (each reads level 0), so separate
+/// calls can run concurrently.
 pub fn resample(
     data: &[u8],
     src_width: u32,
@@ -265,6 +268,8 @@ fn f32s_to_le_bytes(values: &[f32]) -> Vec<u8> {
 /// Pad a little-endian f32 grid on the right and bottom with NaN up to
 /// `dst_width x dst_height`, so level 0 becomes `count * logical0` and a
 /// uniform resample keeps tile boundaries aligned across LODs.
+///
+/// Parallelism: rows are independent.
 pub fn pad(
     data: &[u8],
     src_width: u32,
@@ -417,6 +422,9 @@ impl TileGeometry {
     /// Integer level-0 source sample range `[x0, x1) x [y0, y1)` (unclipped)
     /// that tile `(tx, ty)` of level `lod` reads, for extracting a minimal
     /// window before [`TileGeometry::resample_tile_window`].
+    ///
+    /// Parallelism: windows can be prefetched ahead of resampling; neighbouring
+    /// windows overlap by the halo, so a shared cached source avoids re-reads.
     pub fn source_bounds(&self, tx: u32, ty: u32, lod: u8) -> Result<(i64, i64, i64, i64)> {
         let w = tile_window_params(tx, ty, self.stored_side0, self.border, lod)?;
         let side = f64::from(w.stored);
@@ -437,6 +445,9 @@ impl TileGeometry {
     /// height (NaN = hole). This is the most flexible, memory-bounded entry
     /// point: a baker can decode its native source on the fly instead of
     /// building an f32 grid.
+    ///
+    /// Parallelism: tiles are independent, but `sample` is `FnMut`, so each
+    /// thread needs its own sampler (or a shared `Fn + Sync` one it wraps).
     pub fn resample_tile_from(
         &self,
         mut sample: impl FnMut(usize, usize) -> f32,
@@ -470,10 +481,13 @@ impl TileGeometry {
     /// Resample stored tile `(tx, ty)` of level `lod` from a contiguous
     /// little-endian f32 level-0 grid.
     ///
-    /// Equivalent to `extract_tile(resample(pad(level0), â€¦), â€¦)`. Prefer
+    /// Equivalent to `extract_tile(resample(pad(level0), ...), ...)`. Prefer
     /// [`TileGeometry::resample_tile_from`] or
     /// [`TileGeometry::resample_tile_window`] when the full level-0 grid is
     /// too large to keep in memory.
+    ///
+    /// Parallelism: tiles (of any level) are independent and can be resampled
+    /// concurrently from the shared `data`.
     pub fn resample_tile(
         &self,
         data: &[u8],
@@ -517,6 +531,9 @@ impl TileGeometry {
     /// The window must cover the range returned by
     /// [`TileGeometry::source_bounds`], with NaN in the cells outside the
     /// map. Samples outside the window are treated as NaN.
+    ///
+    /// Parallelism: tiles are independent; extracting the next windows can
+    /// overlap with resampling the current ones.
     pub fn resample_tile_window(
         &self,
         window: GridWindow<'_>,
@@ -678,6 +695,8 @@ pub fn resample_tile_window(
 /// with `border / 2` (floor) halo pixels before it on each axis and the rest
 /// after; when `border` is odd, the extra pixel goes after (right/bottom).
 /// Samples outside the level grid are NaN.
+///
+/// Parallelism: tiles are independent.
 pub fn extract_tile(
     level_data: &[u8],
     level_width: u32,
