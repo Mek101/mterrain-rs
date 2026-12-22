@@ -11,8 +11,7 @@ use crate::{Error, Result};
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
     pub format: Format,
-    /// Stored width (power of two). If `expand_two_plus_one` was requested,
-    /// `pixels` has `(width+1)^2` pixels instead.
+    /// Stored width (power of two).
     pub width: u32,
     pub flags: u16,
     pub min_height: Option<f32>,
@@ -32,11 +31,7 @@ impl DecodedImage {
 }
 
 /// Decode an MResource payload.
-///
-/// If `expand_two_plus_one` is true, the trailing edge column/row is
-/// duplicated so the output has `(width+1)^2` pixels, matching Godot's
-/// `get_data(name, true)` / `get_heightmap_rf(true)` behavior.
-pub fn decode(payload: &[u8], expand_two_plus_one: bool) -> Result<DecodedImage> {
+pub fn decode(payload: &[u8]) -> Result<DecodedImage> {
     let header = Header::parse(payload)?;
     header.validate()?;
     let body = &payload[header.header_size()..];
@@ -71,12 +66,6 @@ pub fn decode(payload: &[u8], expand_two_plus_one: bool) -> Result<DecodedImage>
         }
     };
 
-    let pixels = if expand_two_plus_one {
-        add_empty_pixels_to_right_bottom(&pixels, pixel_size, header.width)?
-    } else {
-        pixels
-    };
-
     Ok(DecodedImage {
         format: header.format,
         width: header.width,
@@ -90,37 +79,4 @@ pub fn decode(payload: &[u8], expand_two_plus_one: bool) -> Result<DecodedImage>
 fn decode_heightmap(header: &Header, data: &[u8]) -> Result<Vec<u8>> {
     let floats = heightmap::decode_body(data, header.width, header.flags)?;
     Ok(heightmap::to_le_bytes(&floats))
-}
-/// Duplicate the trailing edge column/row, matching Godot's
-/// `add_empty_pixels_to_right_bottom`.
-fn add_empty_pixels_to_right_bottom(data: &[u8], pixel_size: usize, width: u32) -> Result<Vec<u8>> {
-    let expected = (width * width) as usize * pixel_size;
-    if data.len() != expected {
-        return Err(Error::BadDataLength {
-            expected,
-            got: data.len(),
-        });
-    }
-    let new_width = width + 1;
-    let mut out = vec![0u8; (new_width * new_width) as usize * pixel_size];
-    for y in 0..width {
-        let old_index = (y * width) as usize * pixel_size;
-        let new_index = (y * new_width) as usize * pixel_size;
-        out[new_index..new_index + width as usize * pixel_size]
-            .copy_from_slice(&data[old_index..old_index + width as usize * pixel_size]);
-        // Right edge pixel.
-        let old_end = old_index + (width as usize - 1) * pixel_size;
-        let new_end = new_index + (new_width as usize - 1) * pixel_size;
-        out[new_end..new_end + pixel_size].copy_from_slice(&data[old_end..old_end + pixel_size]);
-    }
-    // Bottom row.
-    let old_last_row = ((width - 1) * width) as usize * pixel_size;
-    let new_last_row = ((new_width - 1) * new_width) as usize * pixel_size;
-    out[new_last_row..new_last_row + width as usize * pixel_size]
-        .copy_from_slice(&data[old_last_row..old_last_row + width as usize * pixel_size]);
-    // Bottom-right corner.
-    let old_last = ((width - 1) + (width - 1) * width) as usize * pixel_size;
-    let new_last = ((new_width - 1) + (new_width - 1) * new_width) as usize * pixel_size;
-    out[new_last..new_last + pixel_size].copy_from_slice(&data[old_last..old_last + pixel_size]);
-    Ok(out)
 }

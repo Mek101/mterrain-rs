@@ -25,7 +25,7 @@ fn roundtrip_raw_formats() {
         let width = 16u32;
         let data = make_bytes((width * width) as usize * format.pixel_size());
         let encoded = encode(&data, format, Compress::None, FileCompress::None).unwrap();
-        let decoded = decode(&encoded, false).unwrap();
+        let decoded = decode(&encoded).unwrap();
         assert_eq!(decoded.format, format);
         assert_eq!(decoded.width, width);
         assert_eq!(decoded.pixels, data, "format {format:?}");
@@ -38,7 +38,7 @@ fn roundtrip_qoi() {
         let width = 16u32;
         let data = make_bytes((width * width) as usize * format.pixel_size());
         let encoded = encode(&data, format, Compress::Qoi, FileCompress::None).unwrap();
-        let decoded = decode(&encoded, false).unwrap();
+        let decoded = decode(&encoded).unwrap();
         assert_eq!(decoded.pixels, data, "QOI format {format:?}");
     }
 }
@@ -49,7 +49,7 @@ fn roundtrip_png() {
         let width = 16u32;
         let data = make_bytes((width * width) as usize * format.pixel_size());
         let encoded = encode(&data, format, Compress::Png, FileCompress::None).unwrap();
-        let decoded = decode(&encoded, false).unwrap();
+        let decoded = decode(&encoded).unwrap();
         assert_eq!(decoded.pixels, data, "PNG format {format:?}");
     }
 }
@@ -61,7 +61,7 @@ fn roundtrip_file_compression() {
     let format = Format::Rgba8;
     let data = make_bytes((width * width) as usize * format.pixel_size());
     let encoded = encode(&data, format, Compress::Qoi, fc).unwrap();
-    let decoded = decode(&encoded, false).unwrap();
+    let decoded = decode(&encoded).unwrap();
     assert_eq!(decoded.pixels, data, "file compression {fc:?}");
 }
 
@@ -75,7 +75,7 @@ fn roundtrip_heightmap_qtq() {
         file_compress: FileCompress::None,
     };
     let encoded = encode_heightmap(&data, &options).unwrap();
-    let decoded = decode(&encoded, false).unwrap();
+    let decoded = decode(&encoded).unwrap();
     assert_eq!(decoded.format, Format::Rf);
     assert_eq!(decoded.width, width);
     let original: Vec<f32> = data
@@ -101,7 +101,7 @@ fn roundtrip_heightmap_flatten() {
         file_compress: FileCompress::None,
     };
     let encoded = encode_heightmap(&data, &options).unwrap();
-    let decoded = decode(&encoded, false).unwrap();
+    let decoded = decode(&encoded).unwrap();
     let original: Vec<f32> = data
         .as_chunks::<4>()
         .0
@@ -124,7 +124,7 @@ fn roundtrip_heightmap_no_qtq() {
         file_compress: FileCompress::None,
     };
     let encoded = encode_heightmap(&data, &options).unwrap();
-    let decoded = decode(&encoded, false).unwrap();
+    let decoded = decode(&encoded).unwrap();
     assert_eq!(decoded.pixels, data);
 }
 
@@ -137,46 +137,22 @@ fn roundtrip_heightmap_with_holes() {
     data[40..44].copy_from_slice(&f32::NAN.to_le_bytes());
     let options = EncodeOptions::default();
     let encoded = encode_heightmap(&data, &options).unwrap();
-    let decoded = decode(&encoded, false).unwrap();
+    let decoded = decode(&encoded).unwrap();
     let decoded_f = decoded.to_f32_vec().unwrap();
     assert!(decoded_f[0].is_nan());
     assert!(decoded_f[10].is_nan());
 }
 
 #[test]
-fn roundtrip_two_plus_one() {
-    let width = 16u32;
-    let data = make_heightmap(width, 1.0);
-    let options = EncodeOptions {
-        compress_qtq: false,
-        ..Default::default()
-    };
-    let encoded = encode_heightmap(&data, &options).unwrap();
-    let decoded = decode(&encoded, true).unwrap();
-    let new_width = width + 1;
-    assert_eq!(decoded.pixels.len(), (new_width * new_width) as usize * 4);
-    // Check that the right edge is duplicated.
-    let decoded_f = decoded.to_f32_vec().unwrap();
-    for y in 0..width {
-        let left = decoded_f[(y * new_width + width - 1) as usize];
-        let right = decoded_f[(y * new_width + width) as usize];
-        assert_eq!(left, right);
-    }
-}
-
-#[test]
-fn roundtrip_heightmap_plus_one_input() {
-    // Input width is 2^n + 1; encoder should drop the trailing edge.
+fn heightmap_rejects_two_plus_one_width() {
+    // Input width is 2^n + 1; the encoder requires a power of two.
     let width = 17u32; // 16 + 1
     let data = make_heightmap(width, 1.0);
     let options = EncodeOptions {
         compress_qtq: false,
         ..Default::default()
     };
-    let encoded = encode_heightmap(&data, &options).unwrap();
-    let decoded = decode(&encoded, false).unwrap();
-    assert_eq!(decoded.width, 16);
-    assert_eq!(decoded.pixels.len(), 16 * 16 * 4);
+    assert!(encode_heightmap(&data, &options).is_err());
 }
 
 #[test]
@@ -190,7 +166,7 @@ fn roundtrip_heightmap_file_compression() {
             file_compress: fc,
         };
         let encoded = encode_heightmap(&data, &options).unwrap();
-        let decoded = decode(&encoded, false).unwrap();
+        let decoded = decode(&encoded).unwrap();
         let original: Vec<f32> = data
             .as_chunks::<4>()
             .0
@@ -224,7 +200,7 @@ fn reject_unknown_flags() {
     let data = make_bytes(16 * 16 * 4);
     let mut encoded = encode(&data, Format::Rgba8, Compress::None, FileCompress::None).unwrap();
     encoded[2] |= 0x40; // reserved flag bit
-    assert!(decode(&encoded, false).is_err());
+    assert!(decode(&encoded).is_err());
 }
 
 #[test]
@@ -232,7 +208,7 @@ fn reject_qoi_and_png_together() {
     let data = make_bytes(16 * 16 * 4);
     let mut encoded = encode(&data, Format::Rgba8, Compress::None, FileCompress::None).unwrap();
     encoded[2] |= 0x08 | 0x10; // QOI and PNG are mutually exclusive
-    assert!(decode(&encoded, false).is_err());
+    assert!(decode(&encoded).is_err());
 }
 
 #[test]
@@ -244,7 +220,7 @@ fn reject_flatten_without_qtq() {
     };
     let mut encoded = encode_heightmap(&data, &opts).unwrap();
     encoded[2] |= 0x02; // FLATTEN without QTQ
-    assert!(decode(&encoded, false).is_err());
+    assert!(decode(&encoded).is_err());
 }
 
 #[test]
@@ -253,7 +229,7 @@ fn reject_non_power_of_two_width() {
     let mut encoded = encode(&data, Format::Rgba8, Compress::None, FileCompress::None).unwrap();
     encoded[6] = 15;
     encoded[7] = 0;
-    assert!(decode(&encoded, false).is_err());
+    assert!(decode(&encoded).is_err());
 }
 
 #[test]
@@ -263,5 +239,5 @@ fn decode_rejects_wrong_declared_size() {
     let mut encoded = encode(&data, Format::Rgba8, Compress::None, FileCompress::None).unwrap();
     let wrong = (width * width * 4) + 4;
     encoded[8..12].copy_from_slice(&wrong.to_le_bytes());
-    assert!(decode(&encoded, false).is_err());
+    assert!(decode(&encoded).is_err());
 }

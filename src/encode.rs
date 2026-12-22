@@ -128,9 +128,8 @@ pub fn encode(
 
 /// Encode a `FORMAT_RF` heightmap into an MResource payload.
 ///
-/// `data` must be `width*width*4` bytes of little-endian f32 values. The
-/// width may be a power of two or a power of two plus one (in which case the
-/// trailing edge column/row is dropped, matching the upstream behavior).
+/// `data` must be `width*width*4` bytes of little-endian f32 values, where
+/// `width` is a power of two.
 pub fn encode_heightmap(data: &[u8], options: &EncodeOptions) -> Result<Vec<u8>> {
     encode_heightmap_f32(&heightmap::from_le_bytes(data)?, options)
 }
@@ -139,27 +138,14 @@ pub fn encode_heightmap(data: &[u8], options: &EncodeOptions) -> Result<Vec<u8>>
 /// (NaN = hole), with the same width rules.
 pub fn encode_heightmap_f32(data: &[f32], options: &EncodeOptions) -> Result<Vec<u8>> {
     let width = square_width(data.len())?;
-
-    // Drop the trailing edge if the width is 2^n + 1.
-    let (floats, width) = if width > 2 && (width - 1).is_power_of_two() {
-        let new_width = width - 1;
-        let floats: Vec<f32> = data
-            .chunks_exact(width as usize)
-            .take(new_width as usize)
-            .flat_map(|row| &row[..new_width as usize])
-            .copied()
-            .collect();
-        (std::borrow::Cow::Owned(floats), new_width)
-    } else if width.is_power_of_two() {
-        (std::borrow::Cow::Borrowed(data), width)
-    } else {
+    if !width.is_power_of_two() {
         return Err(Error::BadWidth(width));
-    };
+    }
     check_header_width(width)?;
 
     // Unlike upstream, min/max cover every pixel (upstream seeds from a byte
     // and skips pixel 0).
-    let encoded = heightmap::encode_body(&floats, width, options.accuracy, options.compress_qtq)?;
+    let encoded = heightmap::encode_body(data, width, options.accuracy, options.compress_qtq)?;
     let flags = FLAG_IS_HEIGHT_MAP | encoded.flags | options.file_compress.flag();
 
     let data_size_before_file_compress = u32::try_from(encoded.body.len())
