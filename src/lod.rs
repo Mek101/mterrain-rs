@@ -601,7 +601,7 @@ fn check_dimensions(width: u32, height: u32) -> Result<()> {
 }
 
 /// Cut stored tile `(tx, ty)` out of a level grid, ready for
-/// `TileWriter::add_tile`.
+/// `TileWriter::add_tile_at(lod, tx, ty, ..)`.
 ///
 /// The tile is `stored_side * stored_side` little-endian f32 values. Its
 /// logical core starts at level pixel `(tx, ty) * (stored_side - border)`,

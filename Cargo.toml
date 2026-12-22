@@ -14,7 +14,7 @@ qoi = "0.4"
 png = "0.17"
 zstd = "0.13"
 thiserror = "2"
-blob-table = { git = "https://github.com/Mek101/blob-table", rev = "da819f7" }
+blob-table = { git = "https://github.com/Mek101/blob-table", rev = "4c42ec3" }
 
 [dev-dependencies]
 criterion = "0.8"

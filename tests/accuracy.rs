@@ -213,16 +213,19 @@ fn tiles_honor_accuracy() {
         ..Default::default()
     };
     let mut writer = TileWriter::new(Cursor::new(Vec::new()), w, h, opts).unwrap();
+    let meta = *writer.metadata();
     let mut expected = Vec::new();
-    while let Some((_, tx, ty)) = writer.next_tile() {
-        let tile: Vec<f32> = (0..32 * 32)
-            .map(|i| {
-                let (x, y) = (tx * 32 + i % 32, ty * 32 + i / 32);
-                if x < w && y < h { at(x, y) } else { f32::NAN }
-            })
-            .collect();
-        writer.add_tile_f32(&tile).unwrap();
-        expected.push(((tx, ty), tile));
+    for ty in 0..meta.count_y {
+        for tx in 0..meta.count_x {
+            let tile: Vec<f32> = (0..32 * 32)
+                .map(|i| {
+                    let (x, y) = (tx * 32 + i % 32, ty * 32 + i / 32);
+                    if x < w && y < h { at(x, y) } else { f32::NAN }
+                })
+                .collect();
+            writer.add_tile_f32_at(0, tx, ty, &tile).unwrap();
+            expected.push(((tx, ty), tile));
+        }
     }
     let table = writer.finish().unwrap().into_inner();
     let mut reader = TileReader::open(Cursor::new(table), true).unwrap();

@@ -90,7 +90,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 [[package]]
 name = "blob-table"
 version = "0.1.0"
-source = "git+https://github.com/Mek101/blob-table?rev=da819f7#da819f75b556eb1a1d23bd97744b69c24243efaa"
+source = "git+https://github.com/Mek101/blob-table?rev=4c42ec3#4c42ec3c22a2dbe73fe608a6ef532af59249af71"
 dependencies = [
  "argh",
  "crc32c",
