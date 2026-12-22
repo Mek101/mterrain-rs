@@ -84,9 +84,9 @@ fn roundtrip_heightmap_qtq() {
         .iter()
         .map(|c| f32::from_le_bytes(*c))
         .collect();
-    let decoded_f = decoded.as_f32_slice().unwrap();
+    let decoded_f = decoded.to_f32_vec().unwrap();
     for (a, b) in original.iter().zip(decoded_f.iter()) {
-        assert!((a - b).abs() < 0.1, "expected {a}, got {b}");
+        assert!((a - b).abs() <= 0.02 + 1e-5, "expected {a}, got {b}");
     }
 }
 
@@ -108,9 +108,9 @@ fn roundtrip_heightmap_flatten() {
         .iter()
         .map(|c| f32::from_le_bytes(*c))
         .collect();
-    let decoded_f = decoded.as_f32_slice().unwrap();
+    let decoded_f = decoded.to_f32_vec().unwrap();
     for (a, b) in original.iter().zip(decoded_f.iter()) {
-        assert!((a - b).abs() < 2.0, "expected {a}, got {b}");
+        assert!((a - b).abs() <= 0.5 + 0.005, "expected {a}, got {b}");
     }
 }
 
@@ -138,7 +138,7 @@ fn roundtrip_heightmap_with_holes() {
     let options = EncodeOptions::default();
     let encoded = encode_heightmap(&data, &options).unwrap();
     let decoded = decode(&encoded, false).unwrap();
-    let decoded_f = decoded.as_f32_slice().unwrap();
+    let decoded_f = decoded.to_f32_vec().unwrap();
     assert!(decoded_f[0].is_nan());
     assert!(decoded_f[10].is_nan());
 }
@@ -156,7 +156,7 @@ fn roundtrip_two_plus_one() {
     let new_width = width + 1;
     assert_eq!(decoded.pixels.len(), (new_width * new_width) as usize * 4);
     // Check that the right edge is duplicated.
-    let decoded_f = decoded.as_f32_slice().unwrap();
+    let decoded_f = decoded.to_f32_vec().unwrap();
     for y in 0..width {
         let left = decoded_f[(y * new_width + width - 1) as usize];
         let right = decoded_f[(y * new_width + width) as usize];
@@ -197,9 +197,12 @@ fn roundtrip_heightmap_file_compression() {
             .iter()
             .map(|c| f32::from_le_bytes(*c))
             .collect();
-        let decoded_f = decoded.as_f32_slice().unwrap();
+        let decoded_f = decoded.to_f32_vec().unwrap();
         for (a, b) in original.iter().zip(decoded_f.iter()) {
-            assert!((a - b).abs() < 0.1, "fc {fc:?}: expected {a}, got {b}");
+            assert!(
+                (a - b).abs() <= 0.02 + 1e-5,
+                "fc {fc:?}: expected {a}, got {b}"
+            );
         }
     }
 }
@@ -258,7 +261,7 @@ fn decode_rejects_wrong_declared_size() {
     let width = 16u32;
     let data = make_bytes((width * width) as usize * 4);
     let mut encoded = encode(&data, Format::Rgba8, Compress::None, FileCompress::None).unwrap();
-    let wrong = ((width * width * 4) + 4) as u32;
+    let wrong = (width * width * 4) + 4;
     encoded[8..12].copy_from_slice(&wrong.to_le_bytes());
     assert!(decode(&encoded, false).is_err());
 }

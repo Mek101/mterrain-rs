@@ -32,8 +32,6 @@ pub const KNOWN_HEIGHTMAP_FLAGS: u16 =
 
 pub const FLATTEN_MIN_HEIGHT_DIFF: f32 = 10.0;
 pub const FLATTEN_SECTION_WIDTH: u32 = 8;
-#[allow(dead_code)]
-pub const FLATTEN_HEADER_SIZE: usize = 1;
 pub const FLATTEN_SECTION_HEADER_SIZE: usize = 4;
 
 pub const QTQ_HEADER_SIZE: usize = 9;
@@ -121,12 +119,12 @@ impl FileCompress {
         }
     }
 
-    pub fn from_flags(flags: u16) -> Result<Self> {
-        Ok(if flags & FLAG_COMPRESSION_ZSTD != 0 {
+    pub const fn from_flags(flags: u16) -> Self {
+        if flags & FLAG_COMPRESSION_ZSTD != 0 {
             Self::Zstd
         } else {
             Self::None
-        })
+        }
     }
 }
 

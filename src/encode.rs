@@ -2,17 +2,18 @@
 //! `insert_heightmap_rf` for `FORMAT_RF` heightmaps.
 
 use crate::compress;
-use crate::flatten;
 use crate::format::*;
 use crate::header::Header;
+use crate::heightmap;
 use crate::image;
-use crate::qtq;
 use crate::{Error, Result};
 
 /// Options for heightmap encoding.
 #[derive(Debug, Clone)]
 pub struct EncodeOptions {
-    /// Maximum allowed height error for QTQ quantization.
+    /// Maximum absolute height error for QTQ quantization (finite, `>= 0`;
+    /// `0` is lossless). Every decoded sample is within this distance of its
+    /// input, up to f32 rounding.
     pub accuracy: f32,
     /// Whether to apply QTQ quadtree compression.
     pub compress_qtq: bool,
@@ -28,6 +29,35 @@ impl Default for EncodeOptions {
             file_compress: FileCompress::None,
         }
     }
+}
+
+/// Exact integer square root of a pixel count, or an error if `pixels` is not
+/// a non-zero perfect square.
+fn square_width(pixels: usize) -> Result<u32> {
+    let n = pixels as u64;
+    let mut w = (n as f64).sqrt() as u64;
+    // Correct any floating-point rounding of the estimate.
+    while w * w > n {
+        w -= 1;
+    }
+    while (w + 1) * (w + 1) <= n {
+        w += 1;
+    }
+    let width = u32::try_from(w).unwrap_or(u32::MAX);
+    if w == 0 || w * w != n {
+        return Err(Error::BadWidth(width));
+    }
+    Ok(width)
+}
+
+/// The MResource header stores the width in 16 bits.
+fn check_header_width(width: u32) -> Result<()> {
+    if width > u32::from(u16::MAX) {
+        return Err(Error::Unsupported(format!(
+            "width {width} exceeds the 16-bit format limit"
+        )));
+    }
+    Ok(())
 }
 
 /// Encode a generic (non-heightmap) image into an MResource payload.
@@ -52,19 +82,11 @@ pub fn encode(
             got: data.len(),
         });
     }
-    let pixel_amount = data.len() / pixel_size;
-    let width = (pixel_amount as f64).sqrt() as u32;
-    if width == 0 || width * width != pixel_amount as u32 {
-        return Err(Error::BadWidth(width));
-    }
+    let width = square_width(data.len() / pixel_size)?;
     if !width.is_power_of_two() {
         return Err(Error::BadWidth(width));
     }
-    if width > u16::MAX as u32 {
-        return Err(Error::Unsupported(format!(
-            "width {width} exceeds the 16-bit format limit"
-        )));
-    }
+    check_header_width(width)?;
 
     // Godot coerces R8 to L8 when PNG compression is requested.
     let format = if format == Format::R8 && compress == Compress::Png {
@@ -110,110 +132,65 @@ pub fn encode(
 /// width may be a power of two or a power of two plus one (in which case the
 /// trailing edge column/row is dropped, matching the upstream behavior).
 pub fn encode_heightmap(data: &[u8], options: &EncodeOptions) -> Result<Vec<u8>> {
-    const PIXEL_SIZE: usize = 4;
-    if !data.len().is_multiple_of(PIXEL_SIZE) {
-        return Err(Error::BadDataLength {
-            expected: data.len() / PIXEL_SIZE * PIXEL_SIZE,
-            got: data.len(),
-        });
-    }
-    let pixel_amount = data.len() / PIXEL_SIZE;
-    let mut width = (pixel_amount as f64).sqrt() as u32;
-    if width == 0 || width * width != pixel_amount as u32 {
-        return Err(Error::BadWidth(width));
-    }
+    encode_heightmap_f32(&heightmap::from_le_bytes(data)?, options)
+}
+
+/// [`encode_heightmap`] for f32 samples: `data` holds `width*width` heights
+/// (NaN = hole), with the same width rules.
+pub fn encode_heightmap_f32(data: &[f32], options: &EncodeOptions) -> Result<Vec<u8>> {
+    let width = square_width(data.len())?;
 
     // Drop the trailing edge if the width is 2^n + 1.
-    let final_data: Vec<f32>;
-    if width > 2 && (width - 1).is_power_of_two() {
+    let (floats, width) = if width > 2 && (width - 1).is_power_of_two() {
         let new_width = width - 1;
-        let mut floats = Vec::with_capacity((new_width * new_width) as usize);
-        for row in 0..new_width {
-            let start = (row * width) as usize;
-            let end = start + new_width as usize;
-            for i in start..end {
-                let offset = i * PIXEL_SIZE;
-                floats.push(f32::from_le_bytes([
-                    data[offset],
-                    data[offset + 1],
-                    data[offset + 2],
-                    data[offset + 3],
-                ]));
-            }
-        }
-        final_data = floats;
-        width = new_width;
-    } else if width.is_power_of_two() {
-        final_data = data
-            .as_chunks::<PIXEL_SIZE>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
+        let floats: Vec<f32> = data
+            .chunks_exact(width as usize)
+            .take(new_width as usize)
+            .flat_map(|row| &row[..new_width as usize])
+            .copied()
             .collect();
+        (std::borrow::Cow::Owned(floats), new_width)
+    } else if width.is_power_of_two() {
+        (std::borrow::Cow::Borrowed(data), width)
     } else {
         return Err(Error::BadWidth(width));
-    }
+    };
+    check_header_width(width)?;
 
-    // Compute min/max over all pixels (the upstream code has a bug that seeds
-    // from a byte and skips pixel 0; we compute the correct values).
-    let mut min_height = f32::INFINITY;
-    let mut max_height = f32::NEG_INFINITY;
-    for &v in &final_data {
-        if v.is_nan() {
-            continue;
-        }
-        if v.is_infinite() {
-            return Err(Error::NonFiniteHeight(
-                "heightmap contains an infinite sample".into(),
-            ));
-        }
-        if v < min_height {
-            min_height = v;
-        }
-        if v > max_height {
-            max_height = v;
-        }
-    }
-    if min_height > max_height {
-        // All holes.
-        min_height = f32::NAN;
-        max_height = f32::NAN;
-    }
+    // Unlike upstream, min/max cover every pixel (upstream seeds from a byte
+    // and skips pixel 0).
+    let encoded = heightmap::encode_body(&floats, width, options.accuracy, options.compress_qtq)?;
+    let flags = FLAG_IS_HEIGHT_MAP | encoded.flags | options.file_compress.flag();
 
-    let mut flags = FLAG_IS_HEIGHT_MAP;
-    let mut data_part = Vec::new();
-
-    if options.compress_qtq {
-        let mut working = final_data.clone();
-        if max_height - min_height > FLATTEN_MIN_HEIGHT_DIFF {
-            flags |= FLAG_FLATTEN_OLS;
-            let devision = flatten::devision_for_width(width)?;
-            let flatten_header = flatten::flatten_ols(&mut working, width, devision)?;
-            data_part.extend_from_slice(&flatten_header);
-        }
-        flags |= FLAG_COMPRESSION_QTQ;
-        let qtq_data = qtq::compress_qtq(&working, width, options.accuracy)?;
-        data_part.extend_from_slice(&qtq_data);
-    } else {
-        for v in &final_data {
-            data_part.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    let data_size_before_file_compress = u32::try_from(data_part.len())
+    let data_size_before_file_compress = u32::try_from(encoded.body.len())
         .map_err(|_| Error::Unsupported("heightmap body exceeds the 32-bit format limit".into()))?;
-    let data_part = compress::compress(&data_part, options.file_compress)?;
-    flags |= options.file_compress.flag();
+    let data_part = compress::compress(&encoded.body, options.file_compress)?;
 
     let header = Header {
         flags,
         format: Format::Rf,
         width,
         data_size_before_file_compress,
-        min_height: Some(min_height),
-        max_height: Some(max_height),
+        min_height: Some(encoded.min),
+        max_height: Some(encoded.max),
     };
     let mut out = header.serialize();
     out.extend_from_slice(&data_part);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn square_width_is_exact() {
+        assert_eq!(square_width(1).unwrap(), 1);
+        assert_eq!(square_width(16 * 16).unwrap(), 16);
+        assert!(square_width(0).is_err());
+        assert!(square_width(15).is_err());
+        let big = (1usize << 26) - 1;
+        assert_eq!(square_width(big * big).unwrap(), big as u32);
+        assert!(square_width(big * big + 1).is_err());
+    }
 }

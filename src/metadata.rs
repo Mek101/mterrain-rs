@@ -45,7 +45,9 @@ pub struct Metadata {
 pub struct LevelInfo {
     /// LOD exponent (0 = full resolution).
     pub lod: u8,
-    /// `2^lod`.
+    /// Nominal downsampling factor `2^lod` (the stored side ratio). With a
+    /// non-zero border the actual sample-spacing ratio is
+    /// `logical0 / logical`; use [`LevelInfo::sample_spacing`] for geometry.
     pub factor: u32,
     /// Stored tile side at this level: `stored_side >> lod` (power of two).
     pub stored_side: u32,

@@ -12,12 +12,12 @@ use std::ops::Range;
 use blob_table::ReadAt;
 
 use crate::compress;
-use crate::flatten;
 use crate::format::{
-    FLAG_COMPRESSION_QTQ, FLAG_COMPRESSION_ZSTD, FLAG_FLATTEN_OLS, FLATTEN_MIN_HEIGHT_DIFF,
-    FLATTEN_SECTION_HEADER_SIZE, FLATTEN_SECTION_WIDTH, FileCompress, MAX_LOD, MAX_TILE_SIZE,
-    METADATA_SIZE, MIN_BLOCK_SIZE, MIN_TILE_SIZE, QTQ_HEADER_SIZE, TILE_HEADER_SIZE,
+    FLAG_COMPRESSION_QTQ, FLAG_COMPRESSION_ZSTD, FLAG_FLATTEN_OLS, FLATTEN_SECTION_HEADER_SIZE,
+    FLATTEN_SECTION_WIDTH, FileCompress, MAX_LOD, MAX_TILE_SIZE, METADATA_SIZE, MIN_BLOCK_SIZE,
+    MIN_TILE_SIZE, QTQ_HEADER_SIZE, TILE_HEADER_SIZE,
 };
+use crate::heightmap;
 use crate::metadata::{self, LevelInfo, Metadata};
 use crate::qtq;
 use crate::{Error, Result};
@@ -33,7 +33,8 @@ pub struct TileOptions {
     pub stored_side: u32,
     /// Total halo border in pixels across each axis, constant across LOD levels.
     pub border: u8,
-    /// Maximum allowed height error for QTQ quantization.
+    /// Maximum absolute height error for QTQ quantization (finite, `>= 0`;
+    /// `0` is lossless).
     pub accuracy: f32,
     /// Whether tiles use QTQ quadtree compression (otherwise raw f32).
     pub compress_qtq: bool,
@@ -50,6 +51,12 @@ pub struct TileOptions {
     /// and not exceed `MAX_LOD`; each `k` must keep `stored_side >> k >=
     /// MIN_TILE_SIZE` and `stored_side >> k > border`.
     pub lod_levels: Vec<u8>,
+    /// Treat a `2^n + 1` width or height as a Godot-style map whose last
+    /// column/row duplicates its neighbour, and drop it: the metadata then
+    /// records `2^n`, and the caller must feed tiles of the trimmed map.
+    /// Applied per axis, so e.g. a 129-pixel-wide map of any height becomes
+    /// 128 wide. Set to `false` to keep every dimension as given.
+    pub trim_two_plus_one_edge: bool,
 }
 
 impl Default for TileOptions {
@@ -64,6 +71,7 @@ impl Default for TileOptions {
             horizontal_scale: 1.0,
             height_offset: 0.0,
             lod_levels: vec![0],
+            trim_two_plus_one_edge: true,
         }
     }
 }
@@ -77,26 +85,30 @@ impl TileOptions {
     /// Validate `lod_levels` and convert it to the metadata bitmask.
     fn lod_mask(&self) -> Result<u16> {
         if self.lod_levels.first() != Some(&0) {
-            return Err(Error::BadMetadata(
+            return Err(Error::InvalidArgument(
                 "lod_levels must start with level 0".into(),
             ));
         }
+
         let mut mask = 0u16;
         let mut prev: Option<u8> = None;
         for &lod in &self.lod_levels {
             if lod > MAX_LOD {
-                return Err(Error::BadMetadata(format!(
+                return Err(Error::InvalidArgument(format!(
                     "lod {lod} exceeds the maximum {MAX_LOD}"
                 )));
             }
+
             if prev.is_some_and(|p| lod <= p) {
-                return Err(Error::BadMetadata(
+                return Err(Error::InvalidArgument(
                     "lod_levels must be strictly increasing".into(),
                 ));
             }
+
             prev = Some(lod);
             mask |= 1 << lod;
         }
+
         Ok(mask)
     }
 }
@@ -129,6 +141,17 @@ impl DecodedTile {
     pub fn logical_side(&self) -> u32 {
         self.stored_side.saturating_sub(self.border as u32)
     }
+
+    /// Copy the stored tile out as `stored_side * stored_side` f32 heights
+    /// (NaN = hole).
+    pub fn to_f32_vec(&self) -> Vec<f32> {
+        self.pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    }
 }
 
 /// A blob-table reader that fetches only the requested tile payloads.
@@ -141,10 +164,14 @@ pub struct TileReader<R> {
     verify: bool,
 }
 
-/// Streaming tiled writer. Feed full tiles level by level (increasing `lod`),
-/// row-major within each level, and finalize with `finish`; `next_tile`
-/// reports which tile is expected next. The blob-table container is an
-/// implementation detail.
+/// Streaming tiled writer.
+///
+/// Feed exactly `metadata().tile_count()`` full tiles level by level
+/// (increasing `lod`), row-major within each level, and finalize with `finish`;
+/// `next_tile` reports which tile is expected next, `add_tile` stores.
+///
+/// Adding a tile after the last one, or calling `finish` early, returns
+/// [`Error::WriterState`].
 pub struct TileWriter<W: std::io::Write + Seek> {
     writer: blob_table::Writer<W>,
     options: TileOptions,
@@ -154,17 +181,23 @@ pub struct TileWriter<W: std::io::Write + Seek> {
 }
 
 impl<W: std::io::Write + Seek> TileWriter<W> {
-    /// Applies the global 2^n+1 trailing-edge normalization to `width` /
-    /// `height`, writes the metadata blob, and returns a writer that must be
+    /// Applies the 2^n+1 trailing-edge trim to `width` / `height` if
+    /// `options.trim_two_plus_one_edge` is set, writes the metadata blob, and returns a writer that must be
     /// fed exactly `metadata().tile_count()` full tiles: every tile of each
     /// level in `options.lod_levels`, in table order.
     pub fn new(dst: W, width: u32, height: u32, options: TileOptions) -> Result<Self> {
         validate_options(&options)?;
         let lod_mask = options.lod_mask()?;
-        let width = normalize_edge_dimension(width);
-        let height = normalize_edge_dimension(height);
+        let (width, height) = if options.trim_two_plus_one_edge {
+            (
+                normalize_edge_dimension(width),
+                normalize_edge_dimension(height),
+            )
+        } else {
+            (width, height)
+        };
         if width == 0 || height == 0 {
-            return Err(Error::BadWidth(0));
+            return Err(Error::BadDimensions { width, height });
         }
 
         let logical = options.logical_size();
@@ -185,10 +218,10 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         metadata::validate(&metadata)?;
 
         let tile_count = metadata.tile_count();
-        let total =
-            u32::try_from(tile_count).map_err(|_| Error::BadMetadata("too many tiles".into()))?;
+        let total = u32::try_from(tile_count)
+            .map_err(|_| Error::InvalidArgument("too many tiles".into()))?;
         let record_count = u32::try_from(1usize + tile_count)
-            .map_err(|_| Error::BadMetadata("too many table records".into()))?;
+            .map_err(|_| Error::InvalidArgument("too many table records".into()))?;
         let mut writer = blob_table::Writer::new(dst, record_count).map_err(table_err)?;
         writer
             .add_blob(&metadata::write_metadata(&metadata)?)
@@ -214,6 +247,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         if self.written >= self.total {
             return None;
         }
+
         let blob = 1 + self.written as usize;
         self.metadata
             .levels()
@@ -228,43 +262,43 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
     /// bytes of little-endian f32; edge tiles must be padded with NaN holes by
     /// the caller.
     pub fn add_tile(&mut self, data: &[u8]) -> Result<()> {
-        if self.written >= self.total {
-            return Err(Error::BadMetadata("too many tiles".into()));
-        }
-        let (lod, _, _) = self
-            .next_tile()
-            .ok_or_else(|| Error::BadMetadata("too many tiles".into()))?;
+        self.add_tile_f32(&heightmap::from_le_bytes(data)?)
+    }
+
+    /// [`TileWriter::add_tile`] for f32 samples: `data` holds
+    /// `stored_side * stored_side` heights (NaN = hole).
+    pub fn add_tile_f32(&mut self, data: &[f32]) -> Result<()> {
+        let (lod, _, _) = self.next_tile().ok_or_else(|| {
+            Error::WriterState(format!(
+                "all {} tiles have already been written",
+                self.total
+            ))
+        })?;
         let stored_side = self.options.stored_side >> lod;
-        let expected = (stored_side as usize)
-            .checked_mul(stored_side as usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| Error::BadMetadata("tile byte length overflow".into()))?;
+        let expected = (stored_side as usize) * (stored_side as usize);
         if data.len() != expected {
             return Err(Error::BadDataLength {
                 expected,
                 got: data.len(),
             });
         }
-        let floats: Vec<f32> = data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect();
-        let record = encode_tile_floats(&floats, &self.options, stored_side)?;
+
+        let record = encode_tile_floats(data, &self.options, stored_side)?;
         self.writer.add_blob(&record).map_err(table_err)?;
         self.written += 1;
+
         Ok(())
     }
 
     /// Finalize the table index and return the sink.
     pub fn finish(self) -> Result<W> {
         if self.written != self.total {
-            return Err(Error::BadMetadata(format!(
-                "expected {} tiles, got {}",
-                self.total, self.written
+            return Err(Error::WriterState(format!(
+                "finish called after {} of {} tiles",
+                self.written, self.total
             )));
         }
+
         self.writer.finish().map_err(table_err)
     }
 }
@@ -287,6 +321,7 @@ pub fn decode_tile(
     tile_y: u32,
 ) -> Result<DecodedTile> {
     metadata::validate(metadata)?;
+
     let level = locate_tile(metadata, lod, tile_x, tile_y)?.0;
     if record.len() < TILE_HEADER_SIZE {
         return Err(Error::TooShort {
@@ -332,18 +367,9 @@ pub fn decode_tile(
     };
 
     let pixels = if flags & FLAG_COMPRESSION_QTQ != 0 {
-        decode_qtq_body(&body, width, flags)?
+        heightmap::to_le_bytes(&heightmap::decode_body(&body, width, flags)?)
     } else {
-        let expected = (width as usize)
-            .checked_mul(width as usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| Error::BadMetadata("tile byte length overflow".into()))?;
-        if body.len() != expected {
-            return Err(Error::BadDataLength {
-                expected,
-                got: body.len(),
-            });
-        }
+        // Raw f32 body: already in output form (length bounded above).
         body
     };
 
@@ -379,53 +405,46 @@ fn locate_tile(
 ) -> Result<(LevelInfo, usize)> {
     let level = metadata
         .level(lod)
-        .ok_or_else(|| Error::BadMetadata(format!("LOD level {lod} is not stored")))?;
+        .ok_or_else(|| Error::InvalidArgument(format!("LOD level {lod} is not stored")))?;
     let index = metadata
         .blob_index(lod, tile_x, tile_y)
-        .ok_or_else(|| Error::BadMetadata("tile coordinates out of range".into()))?;
+        .ok_or_else(|| Error::InvalidArgument("tile coordinates out of range".into()))?;
+
     Ok((level, index))
 }
 
 fn validate_options(options: &TileOptions) -> Result<()> {
     let tile = options.stored_side;
     if !(MIN_TILE_SIZE..=MAX_TILE_SIZE).contains(&tile) || !tile.is_power_of_two() {
-        return Err(Error::BadMetadata(format!(
+        return Err(Error::InvalidArgument(format!(
             "stored tile size {tile} must be a power of two in {MIN_TILE_SIZE}..={MAX_TILE_SIZE}"
         )));
     }
-    if options.border as u32 >= tile {
-        return Err(Error::BadMetadata(format!(
+
+    if u32::from(options.border) >= tile {
+        return Err(Error::InvalidArgument(format!(
             "border {} must leave at least one logical pixel (border < stored size {tile})",
             options.border
         )));
     }
-    let bytes = (tile as u64)
-        .checked_mul(tile as u64)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| Error::BadMetadata("tile byte length overflow".into()))?;
-    if bytes > u32::MAX as u64 {
-        return Err(Error::BadMetadata(format!(
-            "stored tile size {tile} produces a body larger than u32"
-        )));
-    }
-    if !(options.accuracy.is_finite() && options.accuracy >= 0.0) {
-        return Err(Error::BadMetadata(
-            "accuracy must be finite and >= 0".into(),
-        ));
-    }
+
+    qtq::validate_accuracy(options.accuracy)?;
     if !(options.vertical_scale.is_finite() && options.vertical_scale > 0.0) {
-        return Err(Error::BadMetadata(
+        return Err(Error::InvalidArgument(
             "vertical_scale must be finite and > 0".into(),
         ));
     }
     if !(options.horizontal_scale.is_finite() && options.horizontal_scale > 0.0) {
-        return Err(Error::BadMetadata(
+        return Err(Error::InvalidArgument(
             "horizontal_scale must be finite and > 0".into(),
         ));
     }
     if !options.height_offset.is_finite() {
-        return Err(Error::BadMetadata("height_offset must be finite".into()));
+        return Err(Error::InvalidArgument(
+            "height_offset must be finite".into(),
+        ));
     }
+
     Ok(())
 }
 
@@ -443,46 +462,13 @@ fn validate_tile_flags(flags: u16) -> Result<()> {
 }
 
 fn encode_tile_floats(floats: &[f32], options: &TileOptions, tile: u32) -> Result<Vec<u8>> {
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
-    for &v in floats {
-        if v.is_nan() {
-            continue;
-        }
-        if v.is_infinite() {
-            return Err(Error::NonFiniteHeight(
-                "tile contains an infinite height sample".into(),
-            ));
-        }
-        min = min.min(v);
-        max = max.max(v);
-    }
-    if min > max {
-        min = f32::NAN;
-        max = f32::NAN;
-    }
+    let encoded = heightmap::encode_body(floats, tile, options.accuracy, options.compress_qtq)?;
+    let mut flags = encoded.flags;
+    let mut body = encoded.body;
 
-    let mut flags = 0u16;
-    let mut body = Vec::new();
-
-    if options.compress_qtq {
-        let mut working = floats.to_vec();
-        if max - min > FLATTEN_MIN_HEIGHT_DIFF {
-            let devision = flatten::devision_for_width(tile)?;
-            let header = flatten::flatten_ols(&mut working, tile, devision)?;
-            flags |= FLAG_FLATTEN_OLS;
-            body.extend_from_slice(&header);
-        }
-        flags |= FLAG_COMPRESSION_QTQ;
-        body.extend_from_slice(&qtq::compress_qtq(&working, tile, options.accuracy)?);
-    } else {
-        for v in floats {
-            body.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
+    // Tiles are at most MAX_TILE_SIZE^2 * 4 = 64 MiB, so this always fits.
     let data_size_before = u32::try_from(body.len())
-        .map_err(|_| Error::BadMetadata("tile body larger than u32".into()))?;
+        .map_err(|_| Error::Unsupported("tile body larger than u32".into()))?;
     if options.file_compress == FileCompress::Zstd {
         body = compress::compress(&body, FileCompress::Zstd)?;
         flags |= FLAG_COMPRESSION_ZSTD;
@@ -491,60 +477,10 @@ fn encode_tile_floats(floats: &[f32], options: &TileOptions, tile: u32) -> Resul
     let mut record = Vec::with_capacity(TILE_HEADER_SIZE + body.len());
     record.extend_from_slice(&flags.to_le_bytes());
     record.extend_from_slice(&data_size_before.to_le_bytes());
-    record.extend_from_slice(&min.to_le_bytes());
-    record.extend_from_slice(&max.to_le_bytes());
+    record.extend_from_slice(&encoded.min.to_le_bytes());
+    record.extend_from_slice(&encoded.max.to_le_bytes());
     record.extend_from_slice(&body);
     Ok(record)
-}
-
-fn decode_qtq_body(body: &[u8], width: u32, flags: u16) -> Result<Vec<u8>> {
-    if width > MAX_TILE_SIZE {
-        return Err(Error::BadMetadata(format!(
-            "QTQ tile width {width} exceeds {MAX_TILE_SIZE}"
-        )));
-    }
-    let (floats, consumed) = if flags & FLAG_FLATTEN_OLS != 0 {
-        if body.is_empty() {
-            return Err(Error::BadFlatten("empty FLATTEN data".into()));
-        }
-        let devision_log2 = body[0];
-        let expected_devision = flatten::devision_for_width(width)?;
-        let expected_log2 = expected_devision.trailing_zeros() as u8;
-        if devision_log2 != expected_log2 {
-            return Err(Error::BadFlatten(format!(
-                "devision_log2 {devision_log2} does not match width {width} (expected {expected_log2})"
-            )));
-        }
-        let devision = 1u32 << devision_log2;
-        let flatten_size = 1usize
-            .checked_add(
-                (devision as usize)
-                    .checked_mul(devision as usize)
-                    .and_then(|n| n.checked_mul(FLATTEN_SECTION_HEADER_SIZE))
-                    .ok_or_else(|| Error::BadFlatten("FLATTEN header size overflow".into()))?,
-            )
-            .ok_or_else(|| Error::BadFlatten("FLATTEN header size overflow".into()))?;
-        if body.len() < flatten_size {
-            return Err(Error::BadFlatten("FLATTEN header too short".into()));
-        }
-        let (mut floats, consumed) = qtq::decompress_qtq_counted(&body[flatten_size..], width)?;
-        flatten::unflatten_ols(&mut floats, width, &body[..flatten_size])?;
-        (floats, flatten_size + consumed)
-    } else {
-        qtq::decompress_qtq_counted(body, width)?
-    };
-    if consumed != body.len() {
-        return Err(Error::BadQtq(format!(
-            "trailing bytes after QTQ tree: consumed {consumed} of {}",
-            body.len()
-        )));
-    }
-
-    let mut out = Vec::with_capacity(floats.len() * 4);
-    for v in floats {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    Ok(out)
 }
 
 /// Minimum and maximum possible uncompressed body sizes for a tile. The QTQ
@@ -574,6 +510,7 @@ fn tile_body_bounds(width: u32, flags: u16) -> Result<(usize, usize)> {
     } else {
         0
     };
+
     let leaves = (width / MIN_BLOCK_SIZE) as usize;
     let leaf_count = leaves
         .checked_mul(leaves)
@@ -589,6 +526,7 @@ fn tile_body_bounds(width: u32, flags: u16) -> Result<(usize, usize)> {
     let max_body = flatten_size
         .checked_add(max_qtq)
         .ok_or_else(|| Error::BadMetadata("tile body size overflow".into()))?;
+
     Ok((min_qtq, max_body))
 }
 
@@ -619,6 +557,7 @@ impl<R: Read + Seek> TileReader<R> {
                 "metadata blob length {metadata_len}, expected {METADATA_SIZE}"
             )));
         }
+
         let metadata_bytes = reader.read_blob(0, true).map_err(table_err)?;
         let metadata = metadata::read_metadata(&metadata_bytes)?;
         let expected = 1 + metadata.tile_count();
@@ -661,13 +600,14 @@ impl<R: ReadAt> TileReader<R> {
             .reader
             .open_blob_at(index, self.verify)
             .map_err(table_err)?;
+
         let record = read_blob_stream(blob, max_tile_record_size())?;
         decode_tile(&record, &self.metadata, lod, tile_x, tile_y)
     }
 }
 
 fn table_err(e: blob_table::Error) -> Error {
-    Error::Table(e.to_string())
+    Error::Table(e)
 }
 
 /// Drain a blob stream up to `max` bytes, mapping wrapped blob-table errors
@@ -677,7 +617,10 @@ fn read_blob_stream(blob: impl Read, max: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     limited.read_to_end(&mut out).map_err(table_io_err)?;
     if out.len() > max {
-        return Err(Error::BadMetadata(format!("blob exceeds {max} bytes")));
+        return Err(Error::BadDataLength {
+            expected: max,
+            got: out.len(),
+        });
     }
     Ok(out)
 }
@@ -760,6 +703,7 @@ mod tests {
                 for chunk in tile_data.as_chunks_mut::<4>().0 {
                     *chunk = nan;
                 }
+
                 let x0 = tx * tile;
                 let y0 = ty * tile;
                 let x_end = ((tx + 1) * tile).min(width);
@@ -848,7 +792,7 @@ mod tests {
             }
         }
         let err = read_blob_stream(Endless, 16).unwrap_err();
-        assert!(matches!(err, Error::BadMetadata(_)));
+        assert!(matches!(err, Error::BadDataLength { .. }));
     }
 
     #[test]
@@ -1108,6 +1052,7 @@ mod tests {
             let expected_level =
                 crate::lod::resample(&padded, pad_w, pad_h, level.grid_width, level.grid_height)
                     .unwrap();
+
             let logical = level.logical as i64;
             for ty in 0..level.count_y {
                 for tx in 0..level.count_x {
@@ -1122,6 +1067,7 @@ mod tests {
                         tile.valid_y,
                         y0..(y0 + level.logical).min(level.grid_height)
                     );
+
                     for sy in 0..tile.stored_side {
                         for sx in 0..tile.stored_side {
                             let gx = tx as i64 * logical + sx as i64 - left;
@@ -1159,6 +1105,7 @@ mod tests {
                 }
             }
         }
+
         let missing = (0..=MAX_LOD)
             .find(|k| !opts.lod_levels.contains(k))
             .unwrap();
@@ -1206,7 +1153,7 @@ mod tests {
                 lod_levels: vec![0, 1, 2],
                 ..Default::default()
             },
-            0.1,
+            0.05 + 1e-4,
         );
     }
 
@@ -1237,7 +1184,7 @@ mod tests {
                 lod_levels: vec![0, 1, 2],
                 ..Default::default()
             },
-            0.1,
+            0.05 + 1e-4,
         );
     }
 
@@ -1356,6 +1303,7 @@ mod tests {
             horizontal_scale: 1.0,
             height_offset: 0.0,
             lod_levels: vec![0],
+            trim_two_plus_one_edge: true,
         };
         let blobs = table_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
@@ -1369,7 +1317,7 @@ mod tests {
                     let got = local_float(tile, lx, ly);
                     let expected = (gx + gy) as f32 * 0.1;
                     assert!(
-                        (got - expected).abs() < 0.1,
+                        (got - expected).abs() <= 0.05 + 1e-4,
                         "tile ({},{}) local ({},{}) got {got} expected {expected}",
                         tile.tile_x,
                         tile.tile_y,
@@ -1565,6 +1513,7 @@ mod tests {
             horizontal_scale: 1.0,
             height_offset: 0.0,
             lod_levels: vec![0],
+            trim_two_plus_one_edge: true,
         };
         let blobs = table_blobs(&encode_grid(&data, w, h, &opts));
         let flags = u16::from_le_bytes([blobs[1][0], blobs[1][1]]);
@@ -1574,7 +1523,7 @@ mod tests {
             for x in 0..w {
                 let got = local_float(&tiles[0], x, y);
                 let expected = (x * x + y * y) as f32;
-                assert!((got - expected).abs() < 2.0);
+                assert!((got - expected).abs() <= 0.5 + 0.005);
             }
         }
     }
@@ -1595,6 +1544,7 @@ mod tests {
             horizontal_scale: 1.0,
             height_offset: 0.0,
             lod_levels: vec![0],
+            trim_two_plus_one_edge: true,
         };
         let blobs = table_blobs(&encode_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
@@ -1625,6 +1575,7 @@ mod tests {
             horizontal_scale: 1.0,
             height_offset: 0.0,
             lod_levels: vec![0],
+            trim_two_plus_one_edge: true,
         };
         let blobs = table_blobs(&encode_grid(&data, 16, 16, &opts));
         let mut record = blobs[1].clone();
@@ -1808,6 +1759,46 @@ mod tests {
     }
 
     #[test]
+    fn tile_writer_keeps_edges_when_trim_disabled() {
+        use std::io::Cursor;
+
+        let opts = TileOptions {
+            stored_side: 16,
+            trim_two_plus_one_edge: false,
+            ..Default::default()
+        };
+        let writer = TileWriter::new(Cursor::new(Vec::new()), 17, 129, opts).unwrap();
+        let m = writer.metadata();
+        assert_eq!((m.grid_width, m.grid_height), (17, 129));
+        assert_eq!((m.count_x, m.count_y), (2, 9));
+    }
+
+    #[test]
+    fn writer_state_and_argument_errors_are_typed() {
+        use std::io::Cursor;
+
+        let opts = TileOptions {
+            stored_side: 16,
+            compress_qtq: false,
+            ..Default::default()
+        };
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 16, 16, opts).unwrap();
+        writer.add_tile_f32(&[0.0; 256]).unwrap();
+        assert!(matches!(
+            writer.add_tile_f32(&[0.0; 256]),
+            Err(Error::WriterState(_))
+        ));
+        let bad = TileOptions {
+            accuracy: f32::NAN,
+            ..Default::default()
+        };
+        assert!(matches!(
+            TileWriter::new(Cursor::new(Vec::new()), 16, 16, bad),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
     fn oversized_options_and_metadata_are_rejected_before_allocation() {
         use std::io::Cursor;
 
@@ -1903,6 +1894,7 @@ mod tests {
             horizontal_scale: 1.0,
             height_offset: 0.0,
             lod_levels: vec![0],
+            trim_two_plus_one_edge: true,
         };
         let blobs = table_blobs(&encode_bordered_grid(&data, w, h, &opts));
         let tiles = decode_all(&blobs);
@@ -1917,7 +1909,7 @@ mod tests {
                     if gx >= 0 && gy >= 0 && (gx as u32) < w && (gy as u32) < h {
                         let expected = (gx as u32 + gy as u32) as f32 * 0.1;
                         assert!(
-                            (got - expected).abs() < 0.1,
+                            (got - expected).abs() <= 0.05 + 1e-4,
                             "tile ({},{}) local ({sx},{sy}) got {got} expected {expected}",
                             tile.tile_x,
                             tile.tile_y

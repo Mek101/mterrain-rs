@@ -2,7 +2,7 @@
 name = "mterrain-rs"
 version = "0.1.0"
 edition = "2024"
-description = "Encoder/decoder for the a Godot MTerrain MResource derived format with tiling support"
+description = "Encoder/decoder for a Godot MTerrain MResource-derived format with tiling support"
 license = "MIT"
 
 [lib]
