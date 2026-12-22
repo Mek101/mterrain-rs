@@ -29,8 +29,6 @@ pub use decode::{DecodedImage, decode};
 pub use encode::{EncodeOptions, encode, encode_heightmap, encode_heightmap_f32};
 pub use format::{Compress, FileCompress, Format, MAX_LOD, MAX_TILE_SIZE, MIN_TILE_SIZE};
 pub use lod::{GridWindow, TileGeometry, extract_tile, pad, resample};
-#[allow(deprecated)]
-pub use lod::{resample_tile, resample_tile_from, resample_tile_window, tile_source_bounds};
 pub use metadata::{LevelInfo, Metadata, read_metadata, write_metadata};
 pub use tiles::{DecodedTile, TileOptions, TileReader, TileWriter, decode_tile};
 

@@ -29,13 +29,6 @@ impl DecodedImage {
         }
         heightmap::from_le_bytes(&self.pixels)
     }
-
-    /// Deprecated name of [`DecodedImage::to_f32_vec`]; it returns a copy,
-    /// not a slice.
-    #[deprecated(since = "0.2.0", note = "renamed to `to_f32_vec`")]
-    pub fn as_f32_slice(&self) -> Result<Vec<f32>> {
-        self.to_f32_vec()
-    }
 }
 
 /// Decode an MResource payload.

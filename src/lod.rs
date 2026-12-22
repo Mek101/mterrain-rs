@@ -600,93 +600,6 @@ fn check_dimensions(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
-/// Deprecated: use [`TileGeometry::resample_tile_from`].
-#[deprecated(since = "0.2.0", note = "use `TileGeometry::resample_tile_from`")]
-#[allow(clippy::too_many_arguments)]
-pub fn resample_tile_from(
-    sample: impl FnMut(usize, usize) -> f32,
-    level0_width: u32,
-    level0_height: u32,
-    tx: u32,
-    ty: u32,
-    stored_side0: u32,
-    border: u8,
-    lod: u8,
-) -> Result<Vec<u8>> {
-    TileGeometry::new(stored_side0, border).resample_tile_from(
-        sample,
-        level0_width,
-        level0_height,
-        tx,
-        ty,
-        lod,
-    )
-}
-
-/// Deprecated: use [`TileGeometry::resample_tile`].
-#[deprecated(since = "0.2.0", note = "use `TileGeometry::resample_tile`")]
-#[allow(clippy::too_many_arguments)]
-pub fn resample_tile(
-    data: &[u8],
-    level0_width: u32,
-    level0_height: u32,
-    tx: u32,
-    ty: u32,
-    stored_side0: u32,
-    border: u8,
-    lod: u8,
-) -> Result<Vec<u8>> {
-    TileGeometry::new(stored_side0, border).resample_tile(
-        data,
-        level0_width,
-        level0_height,
-        tx,
-        ty,
-        lod,
-    )
-}
-
-/// Deprecated: use [`TileGeometry::source_bounds`].
-#[deprecated(since = "0.2.0", note = "use `TileGeometry::source_bounds`")]
-pub fn tile_source_bounds(
-    tx: u32,
-    ty: u32,
-    stored_side0: u32,
-    border: u8,
-    lod: u8,
-) -> Result<(i64, i64, i64, i64)> {
-    TileGeometry::new(stored_side0, border).source_bounds(tx, ty, lod)
-}
-
-/// Deprecated: use [`TileGeometry::resample_tile_window`].
-#[deprecated(since = "0.2.0", note = "use `TileGeometry::resample_tile_window`")]
-#[allow(clippy::too_many_arguments)]
-pub fn resample_tile_window(
-    window: &[u8],
-    window_x0: i64,
-    window_y0: i64,
-    window_width: u32,
-    window_height: u32,
-    tx: u32,
-    ty: u32,
-    stored_side0: u32,
-    border: u8,
-    lod: u8,
-) -> Result<Vec<u8>> {
-    TileGeometry::new(stored_side0, border).resample_tile_window(
-        GridWindow {
-            data: window,
-            x0: window_x0,
-            y0: window_y0,
-            width: window_width,
-            height: window_height,
-        },
-        tx,
-        ty,
-        lod,
-    )
-}
-
 /// Cut stored tile `(tx, ty)` out of a level grid, ready for
 /// `TileWriter::add_tile`.
 ///
@@ -1143,41 +1056,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn deprecated_wrappers_match_tile_geometry() {
-        let (w, h) = (100u32, 80u32);
-        let data = grid(w, h);
-        let geom = TileGeometry::new(64, 4);
-        for lod in 0..=2u8 {
-            let full = geom.resample_tile(&data, w, h, 1, 1, lod).unwrap();
-            assert_eq!(resample_tile(&data, w, h, 1, 1, 64, 4, lod).unwrap(), full);
-            let (x0, x1, y0, y1) = tile_source_bounds(1, 1, 64, 4, lod).unwrap();
-            assert_eq!((x0, x1, y0, y1), geom.source_bounds(1, 1, lod).unwrap());
-            let win = window_at(&data, w, h, x0, y0, x1, y1);
-            let ww = (x1 - x0) as u32;
-            let wh = (y1 - y0) as u32;
-            assert_eq!(
-                resample_tile_window(&win, x0, y0, ww, wh, 1, 1, 64, 4, lod).unwrap(),
-                full
-            );
-            assert_eq!(
-                resample_tile_from(
-                    |x, y| at(&data, w, x as u32, y as u32),
-                    w,
-                    h,
-                    1,
-                    1,
-                    64,
-                    4,
-                    lod
-                )
-                .unwrap(),
-                full
-            );
         }
     }
 
