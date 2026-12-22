@@ -40,7 +40,8 @@ pub struct Metadata {
 /// Level `lod` holds the level-0 map box-resampled to the level's target grid
 /// (`count * logical` per axis), re-tiled with a halved stored side
 /// (`stored_side >> lod`) and the constant halo `border`. All sizes are in
-/// level pixels.
+/// level pixels. The tile counts are constant across levels and live on
+/// [`Metadata`] (`count_x`, `count_y`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LevelInfo {
     /// LOD exponent (0 = full resolution).
@@ -57,20 +58,11 @@ pub struct LevelInfo {
     pub grid_width: u32,
     /// Level grid height in pixels (the box-resampled target).
     pub grid_height: u32,
-    /// Tile columns at this level (constant across levels).
-    pub count_x: u32,
-    /// Tile rows at this level (constant across levels).
-    pub count_y: u32,
     /// Blob index of this level's tile `(0, 0)`; its tiles follow row-major.
     pub first_blob: usize,
 }
 
 impl LevelInfo {
-    /// Number of tiles at this level.
-    pub fn tile_count(&self) -> usize {
-        (self.count_x as usize).saturating_mul(self.count_y as usize)
-    }
-
     /// World size of one sample cell (interval) at this level, uniform across
     /// tiles: `horizontal_scale * (stored_side - border) / logical`. Level 0 is
     /// padded to `count * logical`, so every tile shares this spacing.
@@ -90,9 +82,14 @@ impl LevelInfo {
 impl Metadata {
     /// Total number of tiles across all levels (and therefore of tile blobs
     /// after blob 0).
-    pub fn tile_count(self) -> usize {
-        self.levels()
-            .fold(0usize, |acc, l| acc.saturating_add(l.tile_count()))
+    pub fn all_tile_count(&self) -> usize {
+        self.level_tile_count()
+            .saturating_mul(self.lod_mask.count_ones() as usize)
+    }
+
+    /// Number of tiles in a single level.
+    pub fn level_tile_count(&self) -> usize {
+        (self.count_x as usize).saturating_mul(self.count_y as usize)
     }
 
     /// Logical tile size at level 0: the unique (non-halo) core of each tile.
@@ -102,12 +99,14 @@ impl Metadata {
 
     /// Stored levels in table order (increasing `lod`).
     pub fn levels(self) -> impl Iterator<Item = LevelInfo> {
+        let tiles_per_level = self.level_tile_count();
+
         let mut first_blob = 1usize;
         (0..=MAX_LOD)
             .filter(move |&k| self.lod_mask & (1 << k) != 0)
             .map(move |k| {
                 let info = self.level_shape(k, first_blob);
-                first_blob = first_blob.saturating_add(info.tile_count());
+                first_blob = first_blob.saturating_add(tiles_per_level);
                 info
             })
     }
@@ -137,8 +136,6 @@ impl Metadata {
             logical,
             grid_width,
             grid_height,
-            count_x: self.count_x,
-            count_y: self.count_y,
             first_blob,
         }
     }
@@ -146,12 +143,12 @@ impl Metadata {
     /// Blob index (0-based) of tile `(tx, ty)` of level `lod` in the table.
     pub fn blob_index(self, lod: u8, tx: u32, ty: u32) -> Option<usize> {
         let level = self.level(lod)?;
-        if tx >= level.count_x || ty >= level.count_y {
+        if tx >= self.count_x || ty >= self.count_y {
             return None;
         }
 
         let index = (level.first_blob as u64)
-            .checked_add((ty as u64) * (level.count_x as u64) + (tx as u64))?;
+            .checked_add((ty as u64) * (self.count_x as u64) + (tx as u64))?;
         usize::try_from(index).ok()
     }
 }
@@ -296,17 +293,16 @@ pub(crate) fn validate(metadata: &Metadata) -> Result<()> {
             }
         }
     }
+
     // Total tiles over all levels; `1 + total` records must fit a table (u32).
-    let mut total = 0u64;
-    for level in metadata.levels() {
-        let count = (level.count_x as u64) * (level.count_y as u64);
-        total = total
-            .checked_add(count)
-            .ok_or_else(|| Error::BadMetadata("tile count overflow".into()))?;
-    }
+    let tiles_per_level = metadata.level_tile_count() as u64;
+    let total = tiles_per_level
+        .checked_mul(metadata.lod_mask.count_ones() as u64)
+        .ok_or_else(|| Error::BadMetadata("tile count overflow".into()))?;
     if total >= u32::MAX as u64 {
         return Err(Error::BadMetadata("too many tiles for a table".into()));
     }
     usize::try_from(total).map_err(|_| Error::BadMetadata("tile count overflow".into()))?;
+
     Ok(())
 }

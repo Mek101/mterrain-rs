@@ -166,7 +166,7 @@ pub struct TileReader<R> {
 
 /// Streaming tiled writer.
 ///
-/// Feed exactly `metadata().tile_count()`` full tiles level by level
+/// Feed exactly `metadata().all_tile_count()` full tiles level by level
 /// (increasing `lod`), row-major within each level, and finalize with `finish`;
 /// `next_tile` reports which tile is expected next, `add_tile` stores.
 ///
@@ -183,7 +183,7 @@ pub struct TileWriter<W: std::io::Write + Seek> {
 impl<W: std::io::Write + Seek> TileWriter<W> {
     /// Applies the 2^n+1 trailing-edge trim to `width` / `height` if
     /// `options.trim_two_plus_one_edge` is set, writes the metadata blob, and returns a writer that must be
-    /// fed exactly `metadata().tile_count()` full tiles: every tile of each
+    /// fed exactly `metadata().all_tile_count()` full tiles: every tile of each
     /// level in `options.lod_levels`, in table order.
     pub fn new(dst: W, width: u32, height: u32, options: TileOptions) -> Result<Self> {
         validate_options(&options)?;
@@ -217,7 +217,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         };
         metadata::validate(&metadata)?;
 
-        let tile_count = metadata.tile_count();
+        let tile_count = metadata.all_tile_count();
         let total = u32::try_from(tile_count)
             .map_err(|_| Error::InvalidArgument("too many tiles".into()))?;
         let record_count = u32::try_from(1usize + tile_count)
@@ -249,12 +249,14 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         }
 
         let blob = 1 + self.written as usize;
+        let count_x = self.metadata.count_x;
+        let tiles_per_level = self.metadata.level_tile_count();
         self.metadata
             .levels()
-            .find(|l| blob < l.first_blob + l.tile_count())
+            .find(|l| blob < l.first_blob + tiles_per_level)
             .map(|l| {
                 let local = (blob - l.first_blob) as u32;
-                (l.lod, local % l.count_x, local / l.count_x)
+                (l.lod, local % count_x, local / count_x)
             })
     }
 
@@ -560,7 +562,7 @@ impl<R: Read + Seek> TileReader<R> {
 
         let metadata_bytes = reader.read_blob(0, true).map_err(table_err)?;
         let metadata = metadata::read_metadata(&metadata_bytes)?;
-        let expected = 1 + metadata.tile_count();
+        let expected = 1 + metadata.all_tile_count();
         if reader.len() != expected {
             return Err(Error::BadMetadata(format!(
                 "expected {expected} table records, got {}",
@@ -674,7 +676,7 @@ mod tests {
 
     fn decode_all(blobs: &[Vec<u8>]) -> Vec<DecodedTile> {
         let metadata = read_metadata(&blobs[0]).unwrap();
-        let mut out = Vec::with_capacity(metadata.tile_count());
+        let mut out = Vec::with_capacity(metadata.all_tile_count());
         for ty in 0..metadata.count_y {
             for tx in 0..metadata.count_x {
                 let idx = metadata.blob_index(0, tx, ty).unwrap();
@@ -905,8 +907,6 @@ mod tests {
                     logical: 60,
                     grid_width: 300,
                     grid_height: 120,
-                    count_x: 5,
-                    count_y: 2,
                     first_blob: 1,
                 },
                 LevelInfo {
@@ -916,8 +916,6 @@ mod tests {
                     logical: 28,
                     grid_width: 140,
                     grid_height: 56,
-                    count_x: 5,
-                    count_y: 2,
                     first_blob: 11,
                 },
                 LevelInfo {
@@ -927,13 +925,11 @@ mod tests {
                     logical: 12,
                     grid_width: 60,
                     grid_height: 24,
-                    count_x: 5,
-                    count_y: 2,
                     first_blob: 21,
                 },
             ]
         );
-        assert_eq!(m.tile_count(), 30);
+        assert_eq!(m.all_tile_count(), 30);
         assert_eq!(m.level(1).map(|l| l.lod), Some(1));
         assert_eq!(m.level(16), None);
         assert_eq!(m.blob_index(0, 4, 1), Some(10));
@@ -1054,8 +1050,8 @@ mod tests {
                     .unwrap();
 
             let logical = level.logical as i64;
-            for ty in 0..level.count_y {
-                for tx in 0..level.count_x {
+            for ty in 0..meta.count_y {
+                for tx in 0..meta.count_x {
                     let tile = reader.read_tile(level.lod, tx, ty).unwrap();
                     assert_eq!((tile.lod, tile.tile_x, tile.tile_y), (level.lod, tx, ty));
                     assert_eq!(tile.stored_side, level.stored_side);
@@ -1201,7 +1197,7 @@ mod tests {
         };
         // 64x64 -> L0 (32px) 2x2 tiles + L1 (16px) 2x2 tiles = 8 tiles.
         let mut writer = TileWriter::new(Cursor::new(Vec::new()), 64, 64, opts.clone()).unwrap();
-        assert_eq!(writer.metadata().tile_count(), 8);
+        assert_eq!(writer.metadata().all_tile_count(), 8);
         let mut order = Vec::new();
         while let Some((lod, tx, ty)) = writer.next_tile() {
             order.push((lod, tx, ty));
@@ -1655,7 +1651,7 @@ mod tests {
             height_offset: 0.0,
             lod_mask: 1,
         };
-        assert_eq!(m.tile_count(), 1);
+        assert_eq!(m.all_tile_count(), 1);
         assert_eq!(m.blob_index(0, 0, 0), Some(1));
         assert_eq!(m.blob_index(0, 1, 0), None);
         assert!(decode_tile(&[], &m, 0, 1, 0).is_err());
