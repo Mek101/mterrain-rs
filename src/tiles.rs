@@ -168,23 +168,24 @@ pub struct TileReader<R> {
 ///
 /// Feed exactly `metadata().all_tile_count()` full tiles level by level
 /// (increasing `lod`), row-major within each level, and finalize with `finish`;
-/// `next_tile` reports which tile is expected next, `add_tile` stores.
+/// Each tile is added by coordinates with `add_tile_at` / `add_tile_f32_at`, in
+/// any order; every tile must be stored exactly once.
 ///
-/// Adding a tile after the last one, or calling `finish` early, returns
+/// Adding a duplicate tile or calling `finish` early returns
 /// [`Error::WriterState`].
 pub struct TileWriter<W: std::io::Write + Seek> {
     writer: blob_table::Writer<W>,
     options: TileOptions,
     metadata: Metadata,
-    written: u32,
     total: u32,
 }
 
 impl<W: std::io::Write + Seek> TileWriter<W> {
     /// Applies the 2^n+1 trailing-edge trim to `width` / `height` if
-    /// `options.trim_two_plus_one_edge` is set, writes the metadata blob, and returns a writer that must be
-    /// fed exactly `metadata().all_tile_count()` full tiles: every tile of each
-    /// level in `options.lod_levels`, in table order.
+    /// `options.trim_two_plus_one_edge` is set, writes the metadata blob, and
+    /// returns a writer that must be fed exactly `metadata().all_tile_count()`
+    /// full tiles: every tile of each level in `options.lod_levels`, each one
+    /// exactly once.
     pub fn new(dst: W, width: u32, height: u32, options: TileOptions) -> Result<Self> {
         validate_options(&options)?;
         let lod_mask = options.lod_mask()?;
@@ -231,7 +232,6 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
             writer,
             options,
             metadata,
-            written: 0,
             total,
         })
     }
@@ -241,41 +241,49 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         &self.metadata
     }
 
-    /// The `(lod, tile_x, tile_y)` that the next `add_tile` call stores, or
-    /// `None` once every tile has been written.
-    pub fn next_tile(&self) -> Option<(u8, u32, u32)> {
-        if self.written >= self.total {
-            return None;
+    /// Encode and store one full tile at `(lod, tile_x, tile_y)`, in any order.
+    /// `data` is `stored_side * stored_side * 4` bytes of little-endian f32;
+    /// edge tiles must be padded with NaN holes by the caller.
+    pub fn add_tile_at(&mut self, lod: u8, tile_x: u32, tile_y: u32, data: &[u8]) -> Result<()> {
+        self.add_tile_f32_at(lod, tile_x, tile_y, &heightmap::from_le_bytes(data)?)
+    }
+
+    /// [`TileWriter::add_tile_at`] for f32 samples: `data` holds
+    /// `stored_side * stored_side` heights (NaN = hole).
+    pub fn add_tile_f32_at(
+        &mut self,
+        lod: u8,
+        tile_x: u32,
+        tile_y: u32,
+        data: &[f32],
+    ) -> Result<()> {
+        let blob = self.tile_blob(lod, tile_x, tile_y)?;
+        if self.writer.has_blob_at(blob) {
+            return Err(Error::WriterState(format!(
+                "tile ({tile_x}, {tile_y}) of LOD level {lod} has already been written"
+            )));
         }
 
-        let blob = 1 + self.written as usize;
-        let count_x = self.metadata.count_x;
-        let tiles_per_level = self.metadata.level_tile_count();
+        let record = self.encode_tile_f32(lod, data)?;
+        self.writer.add_blob_at(blob, &record).map_err(table_err)?;
+
+        Ok(())
+    }
+
+    /// Resolve a tile's blob-table slot. Metadata occupies slot 0, so the
+    /// 1-based blob index from the metadata is the slot index itself.
+    fn tile_blob(&self, lod: u8, tile_x: u32, tile_y: u32) -> Result<usize> {
         self.metadata
-            .levels()
-            .find(|l| blob < l.first_blob + tiles_per_level)
-            .map(|l| {
-                let local = (blob - l.first_blob) as u32;
-                (l.lod, local % count_x, local / count_x)
+            .blob_index(lod, tile_x, tile_y)
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "tile ({tile_x}, {tile_y}) of LOD level {lod} is not part of this table"
+                ))
             })
     }
 
-    /// Encode and append one full tile. `data` is `stored_side * stored_side * 4`
-    /// bytes of little-endian f32; edge tiles must be padded with NaN holes by
-    /// the caller.
-    pub fn add_tile(&mut self, data: &[u8]) -> Result<()> {
-        self.add_tile_f32(&heightmap::from_le_bytes(data)?)
-    }
-
-    /// [`TileWriter::add_tile`] for f32 samples: `data` holds
-    /// `stored_side * stored_side` heights (NaN = hole).
-    pub fn add_tile_f32(&mut self, data: &[f32]) -> Result<()> {
-        let (lod, _, _) = self.next_tile().ok_or_else(|| {
-            Error::WriterState(format!(
-                "all {} tiles have already been written",
-                self.total
-            ))
-        })?;
+    /// Validate a tile payload for `lod` and encode it into one tile record.
+    fn encode_tile_f32(&self, lod: u8, data: &[f32]) -> Result<Vec<u8>> {
         let stored_side = self.options.stored_side >> lod;
         let expected = (stored_side as usize) * (stored_side as usize);
         if data.len() != expected {
@@ -285,19 +293,18 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
             });
         }
 
-        let record = encode_tile_floats(data, &self.options, stored_side)?;
-        self.writer.add_blob(&record).map_err(table_err)?;
-        self.written += 1;
-
-        Ok(())
+        encode_tile_floats(data, &self.options, stored_side)
     }
 
     /// Finalize the table index and return the sink.
     pub fn finish(self) -> Result<W> {
-        if self.written != self.total {
+        let written = self.writer.written();
+
+        if written != self.total + 1 {
             return Err(Error::WriterState(format!(
                 "finish called after {} of {} tiles",
-                self.written, self.total
+                written.saturating_sub(1),
+                self.total
             )));
         }
 
@@ -717,7 +724,7 @@ mod tests {
                         tile_data[dst..dst + 4].copy_from_slice(&data[src..src + 4]);
                     }
                 }
-                writer.add_tile(&tile_data).unwrap();
+                writer.add_tile_at(0, tx, ty, &tile_data).unwrap();
             }
         }
         writer.finish().unwrap().into_inner()
@@ -757,7 +764,7 @@ mod tests {
                         }
                     }
                 }
-                writer.add_tile(&tile_data).unwrap();
+                writer.add_tile_at(0, tx, ty, &tile_data).unwrap();
             }
         }
         writer.finish().unwrap().into_inner()
@@ -990,8 +997,8 @@ mod tests {
         assert!(write_metadata(&m).is_err());
     }
 
-    /// Encode every level of a logical grid by following `next_tile`, using
-    /// the public `pad` / `resample` / `extract_tile` helpers.
+    /// Encode every level of a logical grid, using the public `pad` /
+    /// `resample` / `extract_tile` helpers.
     fn encode_lod_grid(data: &[u8], width: u32, height: u32, opts: &TileOptions) -> Vec<u8> {
         use std::io::Cursor;
 
@@ -1002,27 +1009,25 @@ mod tests {
         let pad_w = meta.count_x * logical0;
         let pad_h = meta.count_y * logical0;
         let padded = crate::lod::pad(data, width, height, pad_w, pad_h).unwrap();
-        let mut current: Option<(u8, Vec<u8>, u32, u32)> = None;
-        while let Some((lod, tx, ty)) = writer.next_tile() {
-            if current.as_ref().is_none_or(|c| c.0 != lod) {
-                let info = writer.metadata().level(lod).unwrap();
-                let level =
-                    crate::lod::resample(&padded, pad_w, pad_h, info.grid_width, info.grid_height)
-                        .unwrap();
-                current = Some((lod, level, info.grid_width, info.grid_height));
+        for level in meta.levels() {
+            let level_data =
+                crate::lod::resample(&padded, pad_w, pad_h, level.grid_width, level.grid_height)
+                    .unwrap();
+            for ty in 0..meta.count_y {
+                for tx in 0..meta.count_x {
+                    let tile = crate::lod::extract_tile(
+                        &level_data,
+                        level.grid_width,
+                        level.grid_height,
+                        tx,
+                        ty,
+                        opts.stored_side >> level.lod,
+                        opts.border,
+                    )
+                    .unwrap();
+                    writer.add_tile_at(level.lod, tx, ty, &tile).unwrap();
+                }
             }
-            let (_, level, lw, lh) = current.as_ref().unwrap();
-            let tile = crate::lod::extract_tile(
-                level,
-                *lw,
-                *lh,
-                tx,
-                ty,
-                opts.stored_side >> lod,
-                opts.border,
-            )
-            .unwrap();
-            writer.add_tile(&tile).unwrap();
         }
         writer.finish().unwrap().into_inner()
     }
@@ -1198,13 +1203,18 @@ mod tests {
         // 64x64 -> L0 (32px) 2x2 tiles + L1 (16px) 2x2 tiles = 8 tiles.
         let mut writer = TileWriter::new(Cursor::new(Vec::new()), 64, 64, opts.clone()).unwrap();
         assert_eq!(writer.metadata().all_tile_count(), 8);
+        let meta = *writer.metadata();
         let mut order = Vec::new();
-        while let Some((lod, tx, ty)) = writer.next_tile() {
-            order.push((lod, tx, ty));
-            let side = opts.stored_side >> lod;
-            writer
-                .add_tile(&vec![0u8; (side * side * 4) as usize])
-                .unwrap();
+        for level in meta.levels() {
+            for ty in 0..meta.count_y {
+                for tx in 0..meta.count_x {
+                    order.push((level.lod, tx, ty));
+                    let side = opts.stored_side >> level.lod;
+                    writer
+                        .add_tile_at(level.lod, tx, ty, &vec![0u8; (side * side * 4) as usize])
+                        .unwrap();
+                }
+            }
         }
         assert_eq!(
             order,
@@ -1219,18 +1229,177 @@ mod tests {
                 (1, 1, 1),
             ]
         );
-        assert!(writer.add_tile(&vec![0u8; 32 * 32 * 4]).is_err());
+        assert!(matches!(
+            writer.add_tile_at(0, 0, 0, &vec![0u8; 32 * 32 * 4]),
+            Err(Error::WriterState(_))
+        ));
         assert!(writer.finish().is_ok());
 
         let mut short = TileWriter::new(Cursor::new(Vec::new()), 64, 64, opts).unwrap();
-        for _ in 0..7 {
-            let (lod, _, _) = short.next_tile().unwrap();
-            let side = short.options.stored_side >> lod;
-            short
-                .add_tile(&vec![0u8; (side * side * 4) as usize])
-                .unwrap();
+        let meta = *short.metadata();
+        let mut added = 0;
+        'fill: for level in meta.levels() {
+            for ty in 0..meta.count_y {
+                for tx in 0..meta.count_x {
+                    if added == 7 {
+                        break 'fill;
+                    }
+                    let side = meta.stored_side >> level.lod;
+                    short
+                        .add_tile_at(level.lod, tx, ty, &vec![0u8; (side * side * 4) as usize])
+                        .unwrap();
+                    added += 1;
+                }
+            }
         }
+        assert_eq!(added, 7);
         assert!(short.finish().is_err());
+    }
+
+    #[test]
+    fn tile_writer_accepts_out_of_order_tiles() {
+        use std::io::Cursor;
+
+        let opts = TileOptions {
+            stored_side: 16,
+            compress_qtq: false,
+            file_compress: FileCompress::None,
+            ..Default::default()
+        };
+        // 48x48 -> 3x3 = 9 tiles at level 0.
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 48, 48, opts).unwrap();
+        assert_eq!(writer.metadata().all_tile_count(), 9);
+
+        let mut expected = [0.0f32; 9];
+        for idx in (0..9u32).rev() {
+            let (tx, ty) = (idx % 3, idx / 3);
+            let value = idx as f32 + 1.0;
+            let mut data = vec![0u8; 16 * 16 * 4];
+            for chunk in data.as_chunks_mut::<4>().0 {
+                *chunk = value.to_le_bytes();
+            }
+            writer.add_tile_at(0, tx, ty, &data).unwrap();
+            expected[(ty * 3 + tx) as usize] = value;
+        }
+
+        let table = writer.finish().unwrap().into_inner();
+
+        let mut reader = TileReader::open(Cursor::new(table), true).unwrap();
+        for ty in 0..3 {
+            for tx in 0..3 {
+                let tile = reader.read_tile(0, tx, ty).unwrap();
+                let want = expected[(ty * 3 + tx) as usize];
+                assert_eq!(local_float(&tile, 0, 0), want);
+                assert_eq!(local_float(&tile, 15, 15), want);
+            }
+        }
+    }
+
+    #[test]
+    fn tile_writer_rejects_duplicate_tiles() {
+        use std::io::Cursor;
+
+        let opts = TileOptions {
+            stored_side: 16,
+            compress_qtq: false,
+            file_compress: FileCompress::None,
+            ..Default::default()
+        };
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 32, 32, opts).unwrap();
+        let tile = vec![0u8; 16 * 16 * 4];
+
+        writer.add_tile_at(0, 1, 0, &tile).unwrap();
+        assert!(matches!(
+            writer.add_tile_at(0, 1, 0, &tile),
+            Err(Error::WriterState(_))
+        ));
+
+        // The writer remains usable after a rejected duplicate.
+        writer.add_tile_at(0, 0, 0, &tile).unwrap();
+        writer.add_tile_at(0, 0, 1, &tile).unwrap();
+        writer.add_tile_at(0, 1, 1, &tile).unwrap();
+        assert!(writer.finish().is_ok());
+    }
+
+    #[test]
+    fn tile_writer_rejects_invalid_tile_coordinates() {
+        use std::io::Cursor;
+
+        let opts = TileOptions {
+            stored_side: 16,
+            compress_qtq: false,
+            file_compress: FileCompress::None,
+            ..Default::default()
+        };
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 32, 32, opts).unwrap();
+        let tile = vec![0u8; 16 * 16 * 4];
+
+        assert!(matches!(
+            writer.add_tile_at(0, 2, 0, &tile),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            writer.add_tile_at(1, 0, 0, &tile),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn tile_writer_rejects_wrong_tile_data_length() {
+        use std::io::Cursor;
+
+        let opts = TileOptions {
+            stored_side: 16,
+            compress_qtq: false,
+            file_compress: FileCompress::None,
+            ..Default::default()
+        };
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 32, 32, opts).unwrap();
+
+        assert!(matches!(
+            writer.add_tile_at(0, 0, 0, &[0u8; 4]),
+            Err(Error::BadDataLength { .. })
+        ));
+        assert!(matches!(
+            writer.add_tile_f32_at(0, 0, 0, &[0.0; 10]),
+            Err(Error::BadDataLength { .. })
+        ));
+    }
+
+    #[test]
+    fn tile_writer_out_of_order_across_lods() {
+        use std::io::Cursor;
+
+        let opts = TileOptions {
+            stored_side: 32,
+            compress_qtq: false,
+            file_compress: FileCompress::None,
+            lod_levels: vec![0, 1],
+            ..Default::default()
+        };
+        // 64x64 -> L0 (32px) 2x2 tiles + L1 (16px) 2x2 tiles = 8 tiles.
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 64, 64, opts).unwrap();
+
+        let l0 = vec![0u8; 32 * 32 * 4];
+        let l1 = vec![0u8; 16 * 16 * 4];
+        // Fill level 1 first, then level 0, both in reverse order.
+        for (tx, ty) in [(1, 1), (0, 1), (1, 0), (0, 0)] {
+            writer.add_tile_at(1, tx, ty, &l1).unwrap();
+        }
+        for (tx, ty) in [(1, 1), (0, 1), (1, 0), (0, 0)] {
+            writer.add_tile_at(0, tx, ty, &l0).unwrap();
+        }
+
+        let table = writer.finish().unwrap().into_inner();
+        let mut reader = TileReader::open(Cursor::new(table), true).unwrap();
+        for lod in [0u8, 1] {
+            for ty in 0..2 {
+                for tx in 0..2 {
+                    let tile = reader.read_tile(lod, tx, ty).unwrap();
+                    assert_eq!((tile.lod, tile.tile_x, tile.tile_y), (lod, tx, ty));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1738,7 +1907,7 @@ mod tests {
             let dst = (y * 16) as usize * 4;
             tile_data[dst..dst + 16 * 4].copy_from_slice(&data[src..src + 16 * 4]);
         }
-        writer.add_tile(&tile_data).unwrap();
+        writer.add_tile_at(0, 0, 0, &tile_data).unwrap();
         let table = writer.finish().unwrap().into_inner();
 
         let blobs = table_blobs(&table);
@@ -1779,9 +1948,9 @@ mod tests {
             ..Default::default()
         };
         let mut writer = TileWriter::new(Cursor::new(Vec::new()), 16, 16, opts).unwrap();
-        writer.add_tile_f32(&[0.0; 256]).unwrap();
+        writer.add_tile_f32_at(0, 0, 0, &[0.0; 256]).unwrap();
         assert!(matches!(
-            writer.add_tile_f32(&[0.0; 256]),
+            writer.add_tile_f32_at(0, 0, 0, &[0.0; 256]),
             Err(Error::WriterState(_))
         ));
         let bad = TileOptions {
@@ -1956,6 +2125,6 @@ mod tests {
         let mut tile_data = vec![0u8; 16 * 16 * 4];
         tile_data[0..4].copy_from_slice(&f32::INFINITY.to_le_bytes());
         let mut writer = TileWriter::new(Cursor::new(Vec::new()), 16, 16, opts).unwrap();
-        assert!(writer.add_tile(&tile_data).is_err());
+        assert!(writer.add_tile_at(0, 0, 0, &tile_data).is_err());
     }
 }

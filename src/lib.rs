@@ -65,8 +65,8 @@ pub enum Error {
     /// An option or function argument supplied by the caller is invalid.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
-    /// [`TileWriter`] was given more tiles than the table holds, or `finish`
-    /// was called before every tile was written.
+    /// [`TileWriter`] was given a duplicate tile, or `finish` was called before
+    /// every tile was written.
     #[error("tile writer misuse: {0}")]
     WriterState(String),
     #[error("blob-table error: {0}")]
