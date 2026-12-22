@@ -56,56 +56,210 @@ pub fn resample(
         });
     }
 
+    expected_len(dst_width, dst_height)?;
     let x_scale = src_width as f64 / dst_width as f64;
     let y_scale = src_height as f64 / dst_height as f64;
-    let mut out = Vec::with_capacity(expected_len(dst_width, dst_height)?);
+    let xs = AxisSpans::new(0.0, x_scale, dst_width as usize, 0, src_width as i64);
+    let ys = AxisSpans::new(0.0, y_scale, dst_height as usize, 0, src_height as i64);
+    let stride = src_width as usize;
 
-    for dy in 0..dst_height {
-        let y0 = dy as f64 * y_scale;
-        let y1 = (dy + 1) as f64 * y_scale;
+    let out = separable_box(&xs, &ys, |y, x0, row| {
+        let start = y as usize * stride + x0 as usize;
+        decode_f32_le(&data[start * 4..(start + row.len()) * 4], row);
+    });
+    Ok(f32s_to_le_bytes(&out))
+}
 
-        for dx in 0..dst_width {
-            let x0 = dx as f64 * x_scale;
-            let x1 = (dx + 1) as f64 * x_scale;
-            let mut sum = 0.0f64;
-            let mut weight = 0.0f64;
-            let sx0 = x0.floor() as i64;
-            let sx1 = (x1.ceil() as i64).min(src_width as i64);
-            let sy0 = y0.floor() as i64;
-            let sy1 = (y1.ceil() as i64).min(src_height as i64);
+/// Per-axis box-filter footprints: for each output sample along one axis,
+/// the first source index it covers and the coverage weight of each source
+/// sample from there on.
+///
+/// The box filter is separable (the 2D coverage of a source cell is the
+/// product of its per-axis coverages), and NaN masking is linear, so a 2D
+/// resample is a horizontal pass followed by a vertical pass over these spans.
+struct AxisSpans {
+    /// Per output sample: first source index, offset into `weights`, length.
+    spans: Vec<(i64, usize, usize)>,
+    weights: Vec<f64>,
+    /// Union of every span's source range (`lo >= hi` when all are empty).
+    lo: i64,
+    hi: i64,
+}
 
-            for sy in sy0..sy1 {
-                let wy = (y1.min((sy + 1) as f64) - y0.max(sy as f64)).max(0.0);
+impl AxisSpans {
+    /// Output sample `i` covers the source interval
+    /// `[origin + i * step, origin + (i + 1) * step)`; source cell `j` covers
+    /// `[j, j + 1)`. Source cells outside `[clip_lo, clip_hi)` are dropped: the
+    /// callers treat them as holes, which contribute nothing.
+    fn new(origin: f64, step: f64, n: usize, clip_lo: i64, clip_hi: i64) -> Self {
+        let mut spans = Vec::with_capacity(n);
+        let mut weights = Vec::with_capacity(n * (step.ceil() as usize + 1));
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
 
-                for sx in sx0..sx1 {
-                    let wx = (x1.min((sx + 1) as f64) - x0.max(sx as f64)).max(0.0);
-                    if wx <= 0.0 || wy <= 0.0 {
-                        continue;
+        for i in 0..n {
+            let g0 = origin + i as f64 * step;
+            let g1 = origin + (i + 1) as f64 * step;
+            let j0 = (g0.floor() as i64).max(clip_lo);
+            let j1 = (g1.ceil() as i64).min(clip_hi);
+
+            let offset = weights.len();
+            let mut start = j0;
+            for j in j0..j1 {
+                let w = (g1.min((j + 1) as f64) - g0.max(j as f64)).max(0.0);
+                if w > 0.0 {
+                    if weights.len() == offset {
+                        start = j;
                     }
-
-                    let src = ((sy as usize) * (src_width as usize) + sx as usize) * 4;
-                    let v = f32::from_le_bytes([
-                        data[src],
-                        data[src + 1],
-                        data[src + 2],
-                        data[src + 3],
-                    ]);
-                    if !v.is_nan() {
-                        let w = wx * wy;
-                        sum += v as f64 * w;
-                        weight += w;
-                    }
+                    weights.push(w);
+                } else if weights.len() > offset {
+                    // Coverage is contiguous: past the first zero after the
+                    // run, every remaining weight is zero too.
+                    break;
                 }
             }
-            let value = if weight > 0.0 {
-                (sum / weight) as f32
-            } else {
-                f32::NAN
-            };
-            out.extend_from_slice(&value.to_le_bytes());
+
+            let len = weights.len() - offset;
+            if len > 0 {
+                lo = lo.min(start);
+                hi = hi.max(start + len as i64);
+            }
+            spans.push((start, offset, len));
+        }
+
+        Self {
+            spans,
+            weights,
+            lo,
+            hi,
         }
     }
-    Ok(out)
+
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    fn span(&self, i: usize) -> (i64, &[f64]) {
+        let (start, offset, len) = self.spans[i];
+        (start, &self.weights[offset..offset + len])
+    }
+}
+
+/// One source row reduced horizontally: per output column, the coverage-
+/// weighted sum of the non-NaN samples and the total weight of those samples.
+struct HRow {
+    y: i64,
+    sum: Vec<f64>,
+    weight: Vec<f64>,
+}
+
+/// NaN-aware separable box filter.
+///
+/// `fill_row(y, x0, row)` must write the source samples `x0 .. x0 + row.len()`
+/// of source row `y` into `row` (NaN = hole); it is only asked for rows and
+/// columns inside the spans, and each source row at most once.
+///
+/// Each output is `Σ wy·Σ wx·v / Σ wy·Σ wx` over the non-NaN samples of its
+/// footprint, or NaN when the footprint has none: the same value as the
+/// direct 2D coverage average, up to f64 summation order.
+fn separable_box(
+    xs: &AxisSpans,
+    ys: &AxisSpans,
+    mut fill_row: impl FnMut(i64, i64, &mut [f32]),
+) -> Vec<f32> {
+    let dst_w = xs.len();
+    let mut out = vec![f32::NAN; dst_w * ys.len()];
+    if xs.lo >= xs.hi || ys.lo >= ys.hi {
+        return out;
+    }
+
+    let mut src = vec![0.0f32; (xs.hi - xs.lo) as usize];
+    let mut values = vec![0.0f64; src.len()];
+    let mut mask = vec![0.0f64; src.len()];
+
+    // Consecutive output rows share at most two source rows (one when
+    // downsampling, two when upsampling), so a two-row cache means every
+    // source row is reduced exactly once.
+    let mut cache: Vec<HRow> = Vec::with_capacity(2);
+    let mut acc_sum = vec![0.0f64; dst_w];
+    let mut acc_weight = vec![0.0f64; dst_w];
+
+    for dy in 0..ys.len() {
+        let (y0, wys) = ys.span(dy);
+        acc_sum.fill(0.0);
+        acc_weight.fill(0.0);
+
+        for (k, &wy) in wys.iter().enumerate() {
+            let y = y0 + k as i64;
+            let slot = match cache.iter().position(|r| r.y == y) {
+                Some(slot) => slot,
+                None => {
+                    fill_row(y, xs.lo, &mut src);
+                    for ((v, m), &s) in values.iter_mut().zip(mask.iter_mut()).zip(&src) {
+                        let hole = s.is_nan();
+                        *v = if hole { 0.0 } else { s as f64 };
+                        *m = if hole { 0.0 } else { 1.0 };
+                    }
+
+                    let mut row = if cache.len() == 2 {
+                        cache.remove(0)
+                    } else {
+                        HRow {
+                            y,
+                            sum: vec![0.0; dst_w],
+                            weight: vec![0.0; dst_w],
+                        }
+                    };
+                    row.y = y;
+                    for dx in 0..dst_w {
+                        let (x0, wxs) = xs.span(dx);
+                        if wxs.is_empty() {
+                            row.sum[dx] = 0.0;
+                            row.weight[dx] = 0.0;
+                            continue;
+                        }
+                        let base = (x0 - xs.lo) as usize;
+                        let vals = &values[base..base + wxs.len()];
+                        let ms = &mask[base..base + wxs.len()];
+                        let mut s = 0.0;
+                        let mut w = 0.0;
+                        for ((&wx, &v), &m) in wxs.iter().zip(vals).zip(ms) {
+                            s += wx * v;
+                            w += wx * m;
+                        }
+                        row.sum[dx] = s;
+                        row.weight[dx] = w;
+                    }
+                    cache.push(row);
+                    cache.len() - 1
+                }
+            };
+
+            let row = &cache[slot];
+            for dx in 0..dst_w {
+                acc_sum[dx] += wy * row.sum[dx];
+                acc_weight[dx] += wy * row.weight[dx];
+            }
+        }
+
+        let out_row = &mut out[dy * dst_w..(dy + 1) * dst_w];
+        for ((o, &s), &w) in out_row.iter_mut().zip(&acc_sum).zip(&acc_weight) {
+            if w > 0.0 {
+                *o = (s / w) as f32;
+            }
+        }
+    }
+
+    out
+}
+
+fn decode_f32_le(bytes: &[u8], out: &mut [f32]) {
+    for (o, b) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *o = f32::from_le_bytes(*b);
+    }
+}
+
+fn f32s_to_le_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 /// Pad a little-endian f32 grid on the right and bottom with NaN up to
@@ -191,10 +345,22 @@ fn tile_window_params(
     })
 }
 
-/// Box-filter resample one stored tile, reading source heights through
-/// `sample(x, y)` (level-0 integer coordinates; NaN = hole or out of bounds).
+/// Level-0 source rectangle `[x_lo, x_hi) x [y_lo, y_hi)` a tile may read;
+/// samples outside it are holes.
+#[derive(Clone, Copy)]
+struct SourceClip {
+    x_lo: i64,
+    x_hi: i64,
+    y_lo: i64,
+    y_hi: i64,
+}
+
+/// Box-filter resample one stored tile. `fill_row(y, x0, row)` writes the
+/// level-0 samples `x0 .. x0 + row.len()` of row `y` (NaN = hole); it is only
+/// asked for samples inside `clip`.
 fn resample_tile_core(
-    mut sample: impl FnMut(i64, i64) -> f32,
+    fill_row: impl FnMut(i64, i64, &mut [f32]),
+    clip: SourceClip,
     tx: u32,
     ty: u32,
     stored_side0: u32,
@@ -202,50 +368,11 @@ fn resample_tile_core(
     lod: u8,
 ) -> Result<Vec<u8>> {
     let w = tile_window_params(tx, ty, stored_side0, border, lod)?;
+    expected_len(w.stored, w.stored)?;
     let side = w.stored as usize;
-    let mut out = Vec::with_capacity(expected_len(w.stored, w.stored)?);
-
-    for sy in 0..side {
-        let gy0 = w.src_y0 + sy as f64 * w.s;
-        let gy1 = w.src_y0 + (sy + 1) as f64 * w.s;
-
-        for sx in 0..side {
-            let gx0 = w.src_x0 + sx as f64 * w.s;
-            let gx1 = w.src_x0 + (sx + 1) as f64 * w.s;
-            let mut sum = 0.0f64;
-            let mut weight = 0.0f64;
-            let x0 = gx0.floor() as i64;
-            let x1 = gx1.ceil() as i64;
-            let y0 = gy0.floor() as i64;
-            let y1 = gy1.ceil() as i64;
-
-            for yy in y0..y1 {
-                let wy = (gy1.min((yy + 1) as f64) - gy0.max(yy as f64)).max(0.0);
-                for xx in x0..x1 {
-                    let wx = (gx1.min((xx + 1) as f64) - gx0.max(xx as f64)).max(0.0);
-                    if wx <= 0.0 || wy <= 0.0 {
-                        continue;
-                    }
-
-                    let v = sample(xx, yy);
-                    if !v.is_nan() {
-                        let weight_part = wx * wy;
-                        sum += v as f64 * weight_part;
-                        weight += weight_part;
-                    }
-                }
-            }
-
-            let value = if weight > 0.0 {
-                (sum / weight) as f32
-            } else {
-                f32::NAN
-            };
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-
-    Ok(out)
+    let xs = AxisSpans::new(w.src_x0, w.s, side, clip.x_lo, clip.x_hi);
+    let ys = AxisSpans::new(w.src_y0, w.s, side, clip.y_lo, clip.y_hi);
+    Ok(f32s_to_le_bytes(&separable_box(&xs, &ys, fill_row)))
 }
 
 /// Tile layout shared by every LOD level of a table: the level-0 stored tile
@@ -320,15 +447,17 @@ impl TileGeometry {
         lod: u8,
     ) -> Result<Vec<u8>> {
         check_dimensions(level0_width, level0_height)?;
-        let w = i64::from(level0_width);
-        let h = i64::from(level0_height);
         resample_tile_core(
-            |x, y| {
-                if x < 0 || y < 0 || x >= w || y >= h {
-                    f32::NAN
-                } else {
-                    sample(x as usize, y as usize)
+            |y, x0, row| {
+                for (i, v) in row.iter_mut().enumerate() {
+                    *v = sample(x0 as usize + i, y as usize);
                 }
+            },
+            SourceClip {
+                x_lo: 0,
+                x_hi: i64::from(level0_width),
+                y_lo: 0,
+                y_hi: i64::from(level0_height),
             },
             tx,
             ty,
@@ -363,12 +492,21 @@ impl TileGeometry {
             });
         }
         let stride = level0_width as usize;
-        self.resample_tile_from(
-            |x, y| read_f32_le(data, y * stride + x),
-            level0_width,
-            level0_height,
+        resample_tile_core(
+            |y, x0, row| {
+                let start = y as usize * stride + x0 as usize;
+                decode_f32_le(&data[start * 4..(start + row.len()) * 4], row);
+            },
+            SourceClip {
+                x_lo: 0,
+                x_hi: i64::from(level0_width),
+                y_lo: 0,
+                y_hi: i64::from(level0_height),
+            },
             tx,
             ty,
+            self.stored_side0,
+            self.border,
             lod,
         )
     }
@@ -394,17 +532,17 @@ impl TileGeometry {
             });
         }
 
-        let ww = i64::from(window.width);
-        let wh = i64::from(window.height);
         let stride = window.width as usize;
         resample_tile_core(
-            |x, y| {
-                let wx = x - window.x0;
-                let wy = y - window.y0;
-                if wx < 0 || wy < 0 || wx >= ww || wy >= wh {
-                    return f32::NAN;
-                }
-                read_f32_le(window.data, wy as usize * stride + wx as usize)
+            |y, x0, row| {
+                let start = (y - window.y0) as usize * stride + (x0 - window.x0) as usize;
+                decode_f32_le(&window.data[start * 4..(start + row.len()) * 4], row);
+            },
+            SourceClip {
+                x_lo: window.x0,
+                x_hi: window.x0 + i64::from(window.width),
+                y_lo: window.y0,
+                y_hi: window.y0 + i64::from(window.height),
             },
             tx,
             ty,
@@ -443,12 +581,6 @@ fn check_dimensions(width: u32, height: u32) -> Result<()> {
         return Err(Error::BadDimensions { width, height });
     }
     Ok(())
-}
-
-#[inline]
-fn read_f32_le(data: &[u8], index: usize) -> f32 {
-    let i = index * 4;
-    f32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]])
 }
 
 /// Deprecated: use [`TileGeometry::resample_tile_from`].
@@ -637,6 +769,161 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The original direct 2D coverage average, kept as the reference the
+    /// separable kernel must reproduce. `sample` returns NaN out of bounds.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_box(
+        sample: impl Fn(i64, i64) -> f32,
+        origin_x: f64,
+        origin_y: f64,
+        step_x: f64,
+        step_y: f64,
+        dst_w: usize,
+        dst_h: usize,
+    ) -> Vec<f32> {
+        let mut out = Vec::with_capacity(dst_w * dst_h);
+        for dy in 0..dst_h {
+            let y0 = origin_y + dy as f64 * step_y;
+            let y1 = origin_y + (dy + 1) as f64 * step_y;
+            for dx in 0..dst_w {
+                let x0 = origin_x + dx as f64 * step_x;
+                let x1 = origin_x + (dx + 1) as f64 * step_x;
+                let (mut sum, mut weight) = (0.0f64, 0.0f64);
+                for sy in y0.floor() as i64..y1.ceil() as i64 {
+                    let wy = (y1.min((sy + 1) as f64) - y0.max(sy as f64)).max(0.0);
+                    for sx in x0.floor() as i64..x1.ceil() as i64 {
+                        let wx = (x1.min((sx + 1) as f64) - x0.max(sx as f64)).max(0.0);
+                        if wx <= 0.0 || wy <= 0.0 {
+                            continue;
+                        }
+                        let v = sample(sx, sy);
+                        if !v.is_nan() {
+                            sum += v as f64 * wx * wy;
+                            weight += wx * wy;
+                        }
+                    }
+                }
+                out.push(if weight > 0.0 {
+                    (sum / weight) as f32
+                } else {
+                    f32::NAN
+                });
+            }
+        }
+        out
+    }
+
+    /// Pseudo-random terrain-like grid with NaN holes (single pixels and
+    /// blocks), deterministic per `seed`.
+    fn noisy_grid(w: u32, h: u32, seed: u32) -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9) | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let r = next();
+                if r % 23 == 0 || ((x / 7 + y / 5) % 11 == 0 && (x + y) % 3 != 0) {
+                    f32::NAN
+                } else {
+                    (x as f32 * 0.37).sin() * 120.0 + y as f32 * 0.8 + (r % 1000) as f32 * 0.01
+                }
+            })
+            .flat_map(f32::to_le_bytes)
+            .collect()
+    }
+
+    fn assert_close(got: &[u8], want: &[f32], what: &str) {
+        assert_eq!(got.len(), want.len() * 4, "{what}: length");
+        for (i, &b) in want.iter().enumerate() {
+            let a = f32::from_le_bytes(got[i * 4..i * 4 + 4].try_into().unwrap());
+            assert_eq!(
+                a.is_nan(),
+                b.is_nan(),
+                "{what}: hole mismatch at {i} ({a} vs {b})"
+            );
+            if !b.is_nan() {
+                let tol = 1e-6 * b.abs().max(1.0);
+                assert!((a - b).abs() <= tol, "{what}: sample {i} got {a}, want {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn separable_resample_matches_reference() {
+        for (seed, (sw, sh, dw, dh)) in [
+            (250, 120, 117, 53),
+            (250, 120, 250, 120),
+            (64, 64, 7, 3),
+            (60, 60, 28, 28),
+            (37, 41, 37 * 2, 41 * 3), // upsampling
+            (100, 80, 1, 1),
+            (9, 200, 4, 31),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let data = noisy_grid(sw, sh, seed as u32 + 1);
+            let got = resample(&data, sw, sh, dw, dh).unwrap();
+            let want = reference_box(
+                |x, y| {
+                    if x < 0 || y < 0 || x >= sw as i64 || y >= sh as i64 {
+                        f32::NAN
+                    } else {
+                        at(&data, sw, x as u32, y as u32)
+                    }
+                },
+                0.0,
+                0.0,
+                sw as f64 / dw as f64,
+                sh as f64 / dh as f64,
+                dw as usize,
+                dh as usize,
+            );
+            assert_close(&got, &want, &format!("{sw}x{sh} -> {dw}x{dh}"));
+        }
+    }
+
+    #[test]
+    fn separable_tile_matches_reference() {
+        let (w, h) = (230u32, 170u32);
+        let data = noisy_grid(w, h, 99);
+        let sample = |x: i64, y: i64| {
+            if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
+                f32::NAN
+            } else {
+                at(&data, w, x as u32, y as u32)
+            }
+        };
+
+        for (stored0, border) in [(64u32, 4u8), (64, 3), (32, 0), (64, 7)] {
+            let geom = TileGeometry::new(stored0, border);
+            let logical0 = stored0 - border as u32;
+            for lod in 0..=3u8 {
+                let Ok(p) = tile_window_params(0, 0, stored0, border, lod) else {
+                    continue;
+                };
+                let side = p.stored as usize;
+                for ty in 0..h.div_ceil(logical0) {
+                    for tx in 0..w.div_ceil(logical0) {
+                        let p = tile_window_params(tx, ty, stored0, border, lod).unwrap();
+                        let want = reference_box(sample, p.src_x0, p.src_y0, p.s, p.s, side, side);
+                        let got = geom.resample_tile(&data, w, h, tx, ty, lod).unwrap();
+                        assert_close(
+                            &got,
+                            &want,
+                            &format!("{stored0}/{border} lod {lod} tile ({tx},{ty})"),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
