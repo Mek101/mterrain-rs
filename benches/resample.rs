@@ -1,11 +1,11 @@
-//! LOD resampler benchmarks: full-grid `resample` and per-tile
+//! LOD filter benchmarks: full-grid `downsample` and per-tile
 //! `TileGeometry::resample_tile` / `resample_tile_window` on a synthetic
 //! terrain, with and without NaN holes.
 
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use mterrain_rs::{GridWindow, TileGeometry, pad, resample};
+use mterrain_rs::{GridWindow, TileGeometry, downsample};
 
 const SIDE: u32 = 4096;
 
@@ -67,49 +67,44 @@ fn bench(c: &mut Criterion) {
     for (holes_label, holes) in [("solid", 0.0f32), ("holes10", 0.1)] {
         let data = terrain(SIDE, holes);
 
-        // Full-grid path: pad level 0, then resample it to each level grid.
+        // Full-grid path: filter level 0 onto each level's vertex lattice.
         let mut full = c.benchmark_group(format!("full/{holes_label}"));
         full.sample_size(10);
-        for (stored0, border, lods) in [(256u32, 4u8, &[1u8, 3, 5][..]), (64, 4, &[1, 3])] {
-            let logical0 = stored0 - border as u32;
-            let count = SIDE.div_ceil(logical0);
-            let pw = count * logical0;
-            let padded = pad(&data, SIDE, SIDE, pw, pw).unwrap();
-            for &lod in lods {
-                let logical = (stored0 >> lod) - border as u32;
-                let gw = count * logical;
-                full.bench_with_input(
-                    BenchmarkId::new(format!("{stored0}b{border}"), format!("lod{lod}")),
-                    &lod,
-                    |b, _| b.iter(|| resample(black_box(&padded), pw, pw, gw, gw).unwrap()),
-                );
-            }
+        for lod in [1u8, 3, 5] {
+            full.bench_with_input(
+                BenchmarkId::new("downsample", format!("lod{lod}")),
+                &lod,
+                |b, &lod| b.iter(|| downsample(black_box(&data), SIDE, SIDE, lod).unwrap()),
+            );
         }
         full.finish();
 
-        // Per-tile path: an 8x8 block of tiles of a 256/4 table.
-        let geom = TileGeometry::new(256, 4);
+        // Per-tile path on a 64/4 table: the level-`lod` tiles covering the
+        // same 8x8 block of level-0 tiles (4..12 per axis), so every level
+        // filters the same source area.
+        let geom = TileGeometry::new(64, 4);
+        let block = |lod: u8| {
+            let range = (4u32 >> lod)..12u32.div_ceil(1 << lod);
+            range
+                .clone()
+                .flat_map(move |ty| range.clone().map(move |tx| (tx, ty)))
+        };
         let mut tiles = c.benchmark_group(format!("tiles8x8/{holes_label}"));
         tiles.sample_size(10);
-        for lod in [1u8, 3, 5] {
+        for lod in [1u8, 3] {
             tiles.bench_with_input(
                 BenchmarkId::new("resample_tile", format!("lod{lod}")),
                 &lod,
                 |b, &lod| {
                     b.iter(|| {
-                        for ty in 4..12 {
-                            for tx in 4..12 {
-                                black_box(
-                                    geom.resample_tile(&data, SIDE, SIDE, tx, ty, lod).unwrap(),
-                                );
-                            }
+                        for (tx, ty) in block(lod) {
+                            black_box(geom.resample_tile(&data, SIDE, SIDE, tx, ty, lod).unwrap());
                         }
                     })
                 },
             );
 
-            let windows: Vec<_> = (4..12u32)
-                .flat_map(|ty| (4..12u32).map(move |tx| (tx, ty)))
+            let windows: Vec<_> = block(lod)
                 .map(|(tx, ty)| {
                     let b = geom.source_bounds(tx, ty, lod).unwrap();
                     (tx, ty, b, window(&data, SIDE, SIDE, b))

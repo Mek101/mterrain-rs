@@ -1,27 +1,31 @@
 //! Helpers for producing the per-level tiles of a LOD table.
 //!
-//! Level `k` of a tiled table is a box-filter resample of the level-0 map to
-//! the level's target grid size (`count_x * logical_k` per axis), so the tile
-//! count stays constant across levels. Level 0 is first padded (NaN, right and
-//! bottom) to `count * logical0`, so a uniform resample keeps every tile's
-//! boundary anchored to the same level-0 rectangle. Stored tiles keep a
-//! power-of-two side (`stored_side >> k`) and a constant halo border, leaving
-//! the unique logical core `stored_side >> k - border`. Coarse samples no
-//! longer sit on the level-0 lattice, so the consumer must stitch seams
-//! between LOD levels.
+//! Level `k` samples the level-0 map on the vertex lattice of spacing `2^k`:
+//! level-`k` vertex `i` sits exactly on level-0 vertex `i * 2^k`, so every
+//! vertex of a coarse level is also a vertex of each finer level, as CDLOD
+//! geomorphing needs. The value at a level-`k` vertex is the level-0 map
+//! filtered with the vertex-centred tent `w(d) = (2^k - |d|) / 4^k`,
+//! `|d| < 2^k`: the `[1 2 1] / 4` filter applied `k` times with the
+//! decimation between steps, written directly in level-0 terms. Computing
+//! every level straight from level 0 keeps tiles of any level independent.
 //!
-//! With a non-zero border the level-`k` scale `logical0 / logical_k` is not
-//! exactly `2^k` (e.g. `60 / 28` for a 64-pixel tile with a 4-pixel border).
+//! The filter skips NaN holes: a vertex is the weighted average of the
+//! non-hole samples under its kernel, and a hole only when all of them are.
+//! Holes therefore shrink (and small ones vanish) at coarser levels, and a
+//! vertex just past the map's edge still gets a value when its kernel
+//! reaches into the map. This direct definition differs slightly from
+//! applying the hole-skipping `[1 2 1] / 4` level by level near holes and
+//! edges; away from them the two are identical.
 //!
-//! The box filter skips NaN holes and a coarse sample is a hole only when its
-//! whole footprint is, so holes shrink (and small ones vanish) at coarser
-//! levels.
-//!
-//! [`TileGeometry`] resamples one tile at a time with bounded memory and
-//! matches the `pad` → `resample` → `extract_tile` path up to floating-point
+//! See [`crate::Metadata`] for the tile layout of each level.
+//! [`TileGeometry`] filters one tile at a time with bounded memory and
+//! matches the [`downsample`] → [`extract_tile`] path up to floating-point
 //! rounding.
 
-use crate::metadata::Metadata;
+use std::collections::VecDeque;
+
+use crate::format::MAX_LOD;
+use crate::metadata::{Metadata, level_extent};
 use crate::{Error, Result};
 
 fn expected_len(width: u32, height: u32) -> Result<usize> {
@@ -31,27 +35,29 @@ fn expected_len(width: u32, height: u32) -> Result<usize> {
         .ok_or_else(|| Error::InvalidArgument("grid byte length overflow".into()))
 }
 
-/// Box (area-average) resample a little-endian f32 grid from
-/// `src_width x src_height` to `dst_width x dst_height`.
+fn check_lod(lod: u8) -> Result<()> {
+    if lod > MAX_LOD {
+        return Err(Error::InvalidArgument(format!(
+            "lod {lod} exceeds the maximum {MAX_LOD}"
+        )));
+    }
+    Ok(())
+}
+
+/// Filter a little-endian f32 level-0 grid onto the level-`lod` vertex
+/// lattice. Returns the level grid and its `(width, height)`:
+/// `ceil((extent - 1) / 2^lod) + 1` vertices per axis, matching
+/// [`crate::LevelInfo`]'s `grid_width` / `grid_height`.
 ///
-/// Each destination sample is the coverage-weighted average of every source
-/// sample under it; NaN holes are skipped, and a destination whose footprint
-/// contains only holes is NaN. Pass the level-0 grid (already normalized, as
-/// `TileWriter` does with `2^n + 1` inputs) so the source dimensions match the
-/// table metadata.
+/// Level 0 is a copy. NaN holes are skipped; a vertex whose whole kernel is
+/// holes is NaN.
 ///
 /// Parallelism: levels are independent (each reads level 0), so separate
 /// calls can run concurrently.
-pub fn resample(
-    data: &[u8],
-    src_width: u32,
-    src_height: u32,
-    dst_width: u32,
-    dst_height: u32,
-) -> Result<Vec<u8>> {
-    check_dimensions(src_width, src_height)?;
-    check_dimensions(dst_width, dst_height)?;
-    let expected = expected_len(src_width, src_height)?;
+pub fn downsample(data: &[u8], width: u32, height: u32, lod: u8) -> Result<(Vec<u8>, u32, u32)> {
+    check_dimensions(width, height)?;
+    check_lod(lod)?;
+    let expected = expected_len(width, height)?;
     if data.len() != expected {
         return Err(Error::BadDataLength {
             expected,
@@ -59,79 +65,75 @@ pub fn resample(
         });
     }
 
+    let dst_width = level_extent(width, lod);
+    let dst_height = level_extent(height, lod);
     expected_len(dst_width, dst_height)?;
-    let x_scale = src_width as f64 / dst_width as f64;
-    let y_scale = src_height as f64 / dst_height as f64;
-    let xs = AxisSpans::new(0.0, x_scale, dst_width as usize, 0, src_width as i64);
-    let ys = AxisSpans::new(0.0, y_scale, dst_height as usize, 0, src_height as i64);
-    let stride = src_width as usize;
+    let xs = AxisSpans::tent(0, lod, dst_width as usize, 0, i64::from(width));
+    let ys = AxisSpans::tent(0, lod, dst_height as usize, 0, i64::from(height));
+    let stride = width as usize;
 
-    let out = separable_box(&xs, &ys, |y, x0, row| {
+    let out = separable_filter(&xs, &ys, |y, x0, row| {
         let start = y as usize * stride + x0 as usize;
         decode_f32_le(&data[start * 4..(start + row.len()) * 4], row);
     });
-    Ok(f32s_to_le_bytes(&out))
+    Ok((f32s_to_le_bytes(&out), dst_width, dst_height))
 }
 
-/// Per-axis box-filter footprints: for each output sample along one axis,
-/// the first source index it covers and the coverage weight of each source
-/// sample from there on.
+/// Per-axis kernel footprints: for each output sample along one axis, the
+/// first source index it covers and the weight of each source sample from
+/// there on.
 ///
-/// The box filter is separable (the 2D coverage of a source cell is the
-/// product of its per-axis coverages), and NaN masking is linear, so a 2D
-/// resample is a horizontal pass followed by a vertical pass over these spans.
+/// The filter is separable (a source sample's 2D weight is the product of its
+/// per-axis weights) and NaN masking is linear, so a 2D filter is a
+/// horizontal pass followed by a vertical pass over these spans.
 struct AxisSpans {
-    /// Per output sample: first source index, offset into `weights`, length.
+    /// Per output sample: first source index, offset into `kernel`, length.
     spans: Vec<(i64, usize, usize)>,
-    weights: Vec<f64>,
+    /// The shared kernel; every span is a (clipped) slice of it.
+    kernel: Vec<f64>,
     /// Union of every span's source range (`lo >= hi` when all are empty).
     lo: i64,
     hi: i64,
 }
 
+/// Tent weight `(2^lod - |d|) / 4^lod` of a level-0 sample at signed
+/// distance `d` from a level-`lod` vertex (zero for `|d| >= 2^lod`). Exact
+/// in f64: every weight is dyadic.
+fn tent_weight(lod: u8, d: i64) -> f64 {
+    let step = 1i64 << lod;
+    let w = (step - d.abs()).max(0);
+    w as f64 / (step * step) as f64
+}
+
 impl AxisSpans {
-    /// Output sample `i` covers the source interval
-    /// `[origin + i * step, origin + (i + 1) * step)`; source cell `j` covers
-    /// `[j, j + 1)`. Source cells outside `[clip_lo, clip_hi)` are dropped: the
-    /// callers treat them as holes, which contribute nothing.
-    fn new(origin: f64, step: f64, n: usize, clip_lo: i64, clip_hi: i64) -> Self {
+    /// Output sample `i` is level-`lod` vertex `first + i`, centred on
+    /// level-0 sample `(first + i) * 2^lod` with the tent of radius
+    /// `2^lod - 1`. Source samples outside `[clip_lo, clip_hi)` are dropped:
+    /// the callers treat them as holes, which contribute nothing.
+    fn tent(first: i64, lod: u8, n: usize, clip_lo: i64, clip_hi: i64) -> Self {
+        let step = 1i64 << lod;
+        let radius = step - 1;
+        let kernel: Vec<f64> = (-radius..=radius).map(|d| tent_weight(lod, d)).collect();
+
         let mut spans = Vec::with_capacity(n);
-        let mut weights = Vec::with_capacity(n * (step.ceil() as usize + 1));
         let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-
         for i in 0..n {
-            let g0 = origin + i as f64 * step;
-            let g1 = origin + (i + 1) as f64 * step;
-            let j0 = (g0.floor() as i64).max(clip_lo);
-            let j1 = (g1.ceil() as i64).min(clip_hi);
-
-            let offset = weights.len();
-            let mut start = j0;
-            for j in j0..j1 {
-                let w = (g1.min((j + 1) as f64) - g0.max(j as f64)).max(0.0);
-                if w > 0.0 {
-                    if weights.len() == offset {
-                        start = j;
-                    }
-                    weights.push(w);
-                } else if weights.len() > offset {
-                    // Coverage is contiguous: past the first zero after the
-                    // run, every remaining weight is zero too.
-                    break;
-                }
+            let centre = (first + i as i64) * step;
+            let j0 = (centre - radius).max(clip_lo);
+            let j1 = (centre + radius + 1).min(clip_hi);
+            if j0 < j1 {
+                let offset = (j0 - (centre - radius)) as usize;
+                spans.push((j0, offset, (j1 - j0) as usize));
+                lo = lo.min(j0);
+                hi = hi.max(j1);
+            } else {
+                spans.push((0, 0, 0));
             }
-
-            let len = weights.len() - offset;
-            if len > 0 {
-                lo = lo.min(start);
-                hi = hi.max(start + len as i64);
-            }
-            spans.push((start, offset, len));
         }
 
         Self {
             spans,
-            weights,
+            kernel,
             lo,
             hi,
         }
@@ -143,34 +145,37 @@ impl AxisSpans {
 
     fn span(&self, i: usize) -> (i64, &[f64]) {
         let (start, offset, len) = self.spans[i];
-        (start, &self.weights[offset..offset + len])
+        (start, &self.kernel[offset..offset + len])
     }
 }
 
-/// One source row reduced horizontally: per output column, the coverage-
-/// weighted sum of the non-NaN samples and the total weight of those samples.
-struct HRow {
-    y: i64,
+/// An output row being accumulated: per output column, the weighted sum of
+/// the non-NaN samples and the total weight of those samples.
+struct AccRow {
+    dy: usize,
     sum: Vec<f64>,
     weight: Vec<f64>,
 }
 
-/// NaN-aware separable box filter.
+/// NaN-aware separable filter.
 ///
 /// `fill_row(y, x0, row)` must write the source samples `x0 .. x0 + row.len()`
-/// of source row `y` into `row` (NaN = hole); it is only asked for rows and
-/// columns inside the spans, and each source row at most once.
+/// of source row `y` into `row` (NaN = hole); it is asked for every row in
+/// the union of the vertical spans, in increasing order, each exactly once.
 ///
 /// Each output is `Σ wy·Σ wx·v / Σ wy·Σ wx` over the non-NaN samples of its
-/// footprint, or NaN when the footprint has none: the same value as the
-/// direct 2D coverage average, up to f64 summation order.
-fn separable_box(
+/// footprint, or NaN when the footprint has none. Source rows are streamed:
+/// each is reduced horizontally once and added to the (at most two, for a
+/// tent) output rows whose footprint covers it, so memory stays
+/// `O(source row + output row)` whatever the kernel size.
+fn separable_filter(
     xs: &AxisSpans,
     ys: &AxisSpans,
     mut fill_row: impl FnMut(i64, i64, &mut [f32]),
 ) -> Vec<f32> {
     let dst_w = xs.len();
-    let mut out = vec![f32::NAN; dst_w * ys.len()];
+    let dst_h = ys.len();
+    let mut out = vec![f32::NAN; dst_w * dst_h];
     if xs.lo >= xs.hi || ys.lo >= ys.hi {
         return out;
     }
@@ -178,80 +183,95 @@ fn separable_box(
     let mut src = vec![0.0f32; (xs.hi - xs.lo) as usize];
     let mut values = vec![0.0f64; src.len()];
     let mut mask = vec![0.0f64; src.len()];
+    let mut row_sum = vec![0.0f64; dst_w];
+    let mut row_weight = vec![0.0f64; dst_w];
 
-    // Consecutive output rows share at most two source rows (one when
-    // downsampling, two when upsampling), so a two-row cache means every
-    // source row is reduced exactly once.
-    let mut cache: Vec<HRow> = Vec::with_capacity(2);
-    let mut acc_sum = vec![0.0f64; dst_w];
-    let mut acc_weight = vec![0.0f64; dst_w];
+    let mut active: VecDeque<AccRow> = VecDeque::with_capacity(2);
+    let mut spare: Vec<AccRow> = Vec::new();
+    let mut next_dy = 0usize;
 
-    for dy in 0..ys.len() {
-        let (y0, wys) = ys.span(dy);
-        acc_sum.fill(0.0);
-        acc_weight.fill(0.0);
-
-        for (k, &wy) in wys.iter().enumerate() {
-            let y = y0 + k as i64;
-            let slot = match cache.iter().position(|r| r.y == y) {
-                Some(slot) => slot,
-                None => {
-                    fill_row(y, xs.lo, &mut src);
-                    for ((v, m), &s) in values.iter_mut().zip(mask.iter_mut()).zip(&src) {
-                        let hole = s.is_nan();
-                        *v = if hole { 0.0 } else { s as f64 };
-                        *m = if hole { 0.0 } else { 1.0 };
-                    }
-
-                    let mut row = if cache.len() == 2 {
-                        cache.remove(0)
-                    } else {
-                        HRow {
-                            y,
-                            sum: vec![0.0; dst_w],
-                            weight: vec![0.0; dst_w],
-                        }
-                    };
-                    row.y = y;
-                    for dx in 0..dst_w {
-                        let (x0, wxs) = xs.span(dx);
-                        if wxs.is_empty() {
-                            row.sum[dx] = 0.0;
-                            row.weight[dx] = 0.0;
-                            continue;
-                        }
-                        let base = (x0 - xs.lo) as usize;
-                        let vals = &values[base..base + wxs.len()];
-                        let ms = &mask[base..base + wxs.len()];
-                        let mut s = 0.0;
-                        let mut w = 0.0;
-                        for ((&wx, &v), &m) in wxs.iter().zip(vals).zip(ms) {
-                            s += wx * v;
-                            w += wx * m;
-                        }
-                        row.sum[dx] = s;
-                        row.weight[dx] = w;
-                    }
-                    cache.push(row);
-                    cache.len() - 1
-                }
-            };
-
-            let row = &cache[slot];
-            for dx in 0..dst_w {
-                acc_sum[dx] += wy * row.sum[dx];
-                acc_weight[dx] += wy * row.weight[dx];
-            }
-        }
-
-        let out_row = &mut out[dy * dst_w..(dy + 1) * dst_w];
-        for ((o, &s), &w) in out_row.iter_mut().zip(&acc_sum).zip(&acc_weight) {
+    let finish = |row: &AccRow, out: &mut [f32]| {
+        let out_row = &mut out[row.dy * dst_w..(row.dy + 1) * dst_w];
+        for ((o, &s), &w) in out_row.iter_mut().zip(&row.sum).zip(&row.weight) {
             if w > 0.0 {
                 *o = (s / w) as f32;
             }
         }
+    };
+
+    for y in ys.lo..ys.hi {
+        // Retire output rows whose footprint ended above `y`.
+        while let Some(front) = active.front() {
+            let (start, wys) = ys.span(front.dy);
+            if start + wys.len() as i64 > y {
+                break;
+            }
+            let row = active.pop_front().expect("front exists");
+            finish(&row, &mut out);
+            spare.push(row);
+        }
+        // Activate output rows whose footprint starts at or above `y`.
+        // Footprint starts are non-decreasing; empty spans are skipped.
+        while next_dy < dst_h {
+            let (start, wys) = ys.span(next_dy);
+            if !wys.is_empty() && start > y {
+                break;
+            }
+            if !wys.is_empty() {
+                let mut row = spare.pop().unwrap_or_else(|| AccRow {
+                    dy: 0,
+                    sum: vec![0.0; dst_w],
+                    weight: vec![0.0; dst_w],
+                });
+                row.dy = next_dy;
+                row.sum.fill(0.0);
+                row.weight.fill(0.0);
+                active.push_back(row);
+            }
+            next_dy += 1;
+        }
+
+        fill_row(y, xs.lo, &mut src);
+        for ((v, m), &s) in values.iter_mut().zip(mask.iter_mut()).zip(&src) {
+            let hole = s.is_nan();
+            *v = if hole { 0.0 } else { s as f64 };
+            *m = if hole { 0.0 } else { 1.0 };
+        }
+        for dx in 0..dst_w {
+            let (x0, wxs) = xs.span(dx);
+            if wxs.is_empty() {
+                row_sum[dx] = 0.0;
+                row_weight[dx] = 0.0;
+                continue;
+            }
+            let base = (x0 - xs.lo) as usize;
+            let vals = &values[base..base + wxs.len()];
+            let ms = &mask[base..base + wxs.len()];
+            let mut s = 0.0;
+            let mut w = 0.0;
+            for ((&wx, &v), &m) in wxs.iter().zip(vals).zip(ms) {
+                s += wx * v;
+                w += wx * m;
+            }
+            row_sum[dx] = s;
+            row_weight[dx] = w;
+        }
+
+        for acc in active.iter_mut() {
+            let (start, wys) = ys.span(acc.dy);
+            let Some(&wy) = wys.get((y - start) as usize) else {
+                continue;
+            };
+            for dx in 0..dst_w {
+                acc.sum[dx] += wy * row_sum[dx];
+                acc.weight[dx] += wy * row_weight[dx];
+            }
+        }
     }
 
+    for row in &active {
+        finish(row, &mut out);
+    }
     out
 }
 
@@ -265,89 +285,16 @@ fn f32s_to_le_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// Pad a little-endian f32 grid on the right and bottom with NaN up to
-/// `dst_width x dst_height`, so level 0 becomes `count * logical0` and a
-/// uniform resample keeps tile boundaries aligned across LODs.
-///
-/// Parallelism: rows are independent.
-pub fn pad(
-    data: &[u8],
-    src_width: u32,
-    src_height: u32,
-    dst_width: u32,
-    dst_height: u32,
-) -> Result<Vec<u8>> {
-    check_dimensions(src_width, src_height)?;
-    if dst_width < src_width || dst_height < src_height {
+/// Level-`lod` vertex index of a stored tile's first sample, per axis.
+fn tile_first_vertex(t: u32, stored_side: u32, border: u8, lod: u8) -> Result<i64> {
+    if stored_side == 0 || border as u32 >= stored_side {
         return Err(Error::InvalidArgument(format!(
-            "pad target {dst_width}x{dst_height} is smaller than source {src_width}x{src_height}"
+            "border {border} must be smaller than stored size {stored_side}"
         )));
     }
-    let expected = expected_len(src_width, src_height)?;
-    if data.len() != expected {
-        return Err(Error::BadDataLength {
-            expected,
-            got: data.len(),
-        });
-    }
-    let mut out = Vec::with_capacity(expected_len(dst_width, dst_height)?);
-    let nan = f32::NAN.to_le_bytes();
-    for y in 0..dst_height {
-        for x in 0..dst_width {
-            if x < src_width && y < src_height {
-                let src = ((y * src_width + x) as usize) * 4;
-                out.extend_from_slice(&data[src..src + 4]);
-            } else {
-                out.extend_from_slice(&nan);
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Shared per-tile geometry for the memory-bounded resample helpers.
-struct TileWindow {
-    stored: u32,
-    /// Level-0 samples per level-`k` sample (`logical0 / logical_k`).
-    s: f64,
-    /// Level-0 coordinate of the stored tile's top-left sample (fractional).
-    src_x0: f64,
-    src_y0: f64,
-}
-
-fn tile_window_params(
-    tx: u32,
-    ty: u32,
-    stored_side0: u32,
-    border: u8,
-    lod: u8,
-) -> Result<TileWindow> {
-    if stored_side0 == 0 || border as u32 >= stored_side0 {
-        return Err(Error::InvalidArgument(format!(
-            "border {border} must be smaller than stored size {stored_side0}"
-        )));
-    }
-
-    let stored = stored_side0 >> lod;
-    if stored == 0 || border as u32 >= stored {
-        return Err(Error::InvalidArgument(format!(
-            "lod {lod} leaves an empty tile (stored {stored} px, border {border})"
-        )));
-    }
-
-    let logical0 = (stored_side0 - border as u32) as f64;
-    let logical_k = (stored - border as u32) as f64;
-    let s = logical0 / logical_k;
-    let left = (border / 2) as f64;
-    let src_x0 = tx as f64 * logical0 - left * s;
-    let src_y0 = ty as f64 * logical0 - left * s;
-
-    Ok(TileWindow {
-        stored,
-        s,
-        src_x0,
-        src_y0,
-    })
+    check_lod(lod)?;
+    let logical = i64::from(stored_side - border as u32);
+    Ok(i64::from(t) * logical - i64::from(border / 2))
 }
 
 /// Level-0 source rectangle `[x_lo, x_hi) x [y_lo, y_hi)` a tile may read;
@@ -360,34 +307,14 @@ struct SourceClip {
     y_hi: i64,
 }
 
-/// Box-filter resample one stored tile. `fill_row(y, x0, row)` writes the
-/// level-0 samples `x0 .. x0 + row.len()` of row `y` (NaN = hole); it is only
-/// asked for samples inside `clip`.
-fn resample_tile_core(
-    fill_row: impl FnMut(i64, i64, &mut [f32]),
-    clip: SourceClip,
-    tx: u32,
-    ty: u32,
-    stored_side0: u32,
-    border: u8,
-    lod: u8,
-) -> Result<Vec<u8>> {
-    let w = tile_window_params(tx, ty, stored_side0, border, lod)?;
-    expected_len(w.stored, w.stored)?;
-    let side = w.stored as usize;
-    let xs = AxisSpans::new(w.src_x0, w.s, side, clip.x_lo, clip.x_hi);
-    let ys = AxisSpans::new(w.src_y0, w.s, side, clip.y_lo, clip.y_hi);
-    Ok(f32s_to_le_bytes(&separable_box(&xs, &ys, fill_row)))
-}
-
-/// Tile layout shared by every LOD level of a table: the level-0 stored tile
-/// side and the constant halo border. Level `k` stores tiles of
-/// `stored_side0 >> k` pixels with a logical core of
-/// `(stored_side0 >> k) - border`.
+/// Tile layout shared by every LOD level of a table: the stored tile side
+/// and the halo border, both constant across levels. Tile `(tx, ty)` of
+/// level `lod` holds level-`lod` vertices starting at
+/// `(tx, ty) * (stored_side - border) - border / 2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TileGeometry {
-    /// Level-0 stored tile side, including the halo border.
-    pub stored_side0: u32,
+    /// Stored tile side, including the halo border.
+    pub stored_side: u32,
     /// Total halo border in pixels across each axis.
     pub border: u8,
 }
@@ -407,9 +334,9 @@ pub struct GridWindow<'a> {
 }
 
 impl TileGeometry {
-    pub const fn new(stored_side0: u32, border: u8) -> Self {
+    pub const fn new(stored_side: u32, border: u8) -> Self {
         Self {
-            stored_side0,
+            stored_side,
             border,
         }
     }
@@ -419,26 +346,54 @@ impl TileGeometry {
         Self::new(metadata.stored_side, metadata.border)
     }
 
-    /// Integer level-0 source sample range `[x0, x1) x [y0, y1)` (unclipped)
-    /// that tile `(tx, ty)` of level `lod` reads, for extracting a minimal
-    /// window before [`TileGeometry::resample_tile_window`].
-    ///
-    /// Parallelism: windows can be prefetched ahead of resampling; neighbouring
-    /// windows overlap by the halo, so a shared cached source avoids re-reads.
-    pub fn source_bounds(&self, tx: u32, ty: u32, lod: u8) -> Result<(i64, i64, i64, i64)> {
-        let w = tile_window_params(tx, ty, self.stored_side0, self.border, lod)?;
-        let side = f64::from(w.stored);
-
+    fn spans(&self, tx: u32, ty: u32, lod: u8, clip: SourceClip) -> Result<(AxisSpans, AxisSpans)> {
+        let fx = tile_first_vertex(tx, self.stored_side, self.border, lod)?;
+        let fy = tile_first_vertex(ty, self.stored_side, self.border, lod)?;
+        expected_len(self.stored_side, self.stored_side)?;
+        let side = self.stored_side as usize;
         Ok((
-            w.src_x0.floor() as i64,
-            (w.src_x0 + side * w.s).ceil() as i64,
-            w.src_y0.floor() as i64,
-            (w.src_y0 + side * w.s).ceil() as i64,
+            AxisSpans::tent(fx, lod, side, clip.x_lo, clip.x_hi),
+            AxisSpans::tent(fy, lod, side, clip.y_lo, clip.y_hi),
         ))
     }
 
-    /// Resample stored tile `(tx, ty)` of level `lod` from a per-sample
-    /// height reader, without ever materializing a full level-0 grid.
+    fn filter_tile(
+        &self,
+        fill_row: impl FnMut(i64, i64, &mut [f32]),
+        clip: SourceClip,
+        tx: u32,
+        ty: u32,
+        lod: u8,
+    ) -> Result<Vec<u8>> {
+        let (xs, ys) = self.spans(tx, ty, lod, clip)?;
+        Ok(f32s_to_le_bytes(&separable_filter(&xs, &ys, fill_row)))
+    }
+
+    /// Integer level-0 source sample range `[x0, x1) x [y0, y1)` (unclipped)
+    /// that tile `(tx, ty)` of level `lod` reads: its stored vertices'
+    /// level-0 positions widened by the kernel radius `2^lod - 1`. Use it to
+    /// extract a minimal window before [`TileGeometry::resample_tile_window`].
+    ///
+    /// Parallelism: windows can be prefetched ahead of filtering; neighbouring
+    /// windows overlap by the halo and the kernel, so a shared cached source
+    /// avoids re-reads.
+    pub fn source_bounds(&self, tx: u32, ty: u32, lod: u8) -> Result<(i64, i64, i64, i64)> {
+        let fx = tile_first_vertex(tx, self.stored_side, self.border, lod)?;
+        let fy = tile_first_vertex(ty, self.stored_side, self.border, lod)?;
+        let step = 1i64 << lod;
+        let radius = step - 1;
+        let last = i64::from(self.stored_side) - 1;
+
+        Ok((
+            fx * step - radius,
+            (fx + last) * step + radius + 1,
+            fy * step - radius,
+            (fy + last) * step + radius + 1,
+        ))
+    }
+
+    /// Filter stored tile `(tx, ty)` of level `lod` from a per-sample height
+    /// reader, without ever materializing a full level-0 grid.
     ///
     /// `sample(x, y)` is called only for in-bounds level-0 coordinates
     /// (`0 <= x < level0_width`, `0 <= y < level0_height`) and returns the
@@ -458,7 +413,7 @@ impl TileGeometry {
         lod: u8,
     ) -> Result<Vec<u8>> {
         check_dimensions(level0_width, level0_height)?;
-        resample_tile_core(
+        self.filter_tile(
             |y, x0, row| {
                 for (i, v) in row.iter_mut().enumerate() {
                     *v = sample(x0 as usize + i, y as usize);
@@ -472,21 +427,19 @@ impl TileGeometry {
             },
             tx,
             ty,
-            self.stored_side0,
-            self.border,
             lod,
         )
     }
 
-    /// Resample stored tile `(tx, ty)` of level `lod` from a contiguous
+    /// Filter stored tile `(tx, ty)` of level `lod` from a contiguous
     /// little-endian f32 level-0 grid.
     ///
-    /// Equivalent to `extract_tile(resample(pad(level0), ...), ...)`. Prefer
+    /// Equivalent to `extract_tile(downsample(level0, lod), ...)`. Prefer
     /// [`TileGeometry::resample_tile_from`] or
     /// [`TileGeometry::resample_tile_window`] when the full level-0 grid is
     /// too large to keep in memory.
     ///
-    /// Parallelism: tiles (of any level) are independent and can be resampled
+    /// Parallelism: tiles (of any level) are independent and can be filtered
     /// concurrently from the shared `data`.
     pub fn resample_tile(
         &self,
@@ -506,7 +459,7 @@ impl TileGeometry {
             });
         }
         let stride = level0_width as usize;
-        resample_tile_core(
+        self.filter_tile(
             |y, x0, row| {
                 let start = y as usize * stride + x0 as usize;
                 decode_f32_le(&data[start * 4..(start + row.len()) * 4], row);
@@ -519,13 +472,11 @@ impl TileGeometry {
             },
             tx,
             ty,
-            self.stored_side0,
-            self.border,
             lod,
         )
     }
 
-    /// Resample stored tile `(tx, ty)` of level `lod` from a caller-extracted
+    /// Filter stored tile `(tx, ty)` of level `lod` from a caller-extracted
     /// window of the level-0 grid.
     ///
     /// The window must cover the range returned by
@@ -533,7 +484,7 @@ impl TileGeometry {
     /// map. Samples outside the window are treated as NaN.
     ///
     /// Parallelism: tiles are independent; extracting the next windows can
-    /// overlap with resampling the current ones.
+    /// overlap with filtering the current ones.
     pub fn resample_tile_window(
         &self,
         window: GridWindow<'_>,
@@ -550,7 +501,7 @@ impl TileGeometry {
         }
 
         let stride = window.width as usize;
-        resample_tile_core(
+        self.filter_tile(
             |y, x0, row| {
                 let start = (y - window.y0) as usize * stride + (x0 - window.x0) as usize;
                 decode_f32_le(&window.data[start * 4..(start + row.len()) * 4], row);
@@ -563,14 +514,12 @@ impl TileGeometry {
             },
             tx,
             ty,
-            self.stored_side0,
-            self.border,
             lod,
         )
     }
 
-    /// Cut stored tile `(tx, ty)` of level `lod` out of that level's grid;
-    /// see [`extract_tile`].
+    /// Cut stored tile `(tx, ty)` out of a level grid (any level: the stored
+    /// side is constant); see [`extract_tile`].
     pub fn extract_tile(
         &self,
         level_data: &[u8],
@@ -578,16 +527,14 @@ impl TileGeometry {
         level_height: u32,
         tx: u32,
         ty: u32,
-        lod: u8,
     ) -> Result<Vec<u8>> {
-        let stored_side = self.stored_side0.checked_shr(u32::from(lod)).unwrap_or(0);
         extract_tile(
             level_data,
             level_width,
             level_height,
             tx,
             ty,
-            stored_side,
+            self.stored_side,
             self.border,
         )
     }
@@ -673,17 +620,6 @@ mod tests {
         f32::from_le_bytes(data[i..i + 4].try_into().unwrap())
     }
 
-    fn region(data: &[u8], w: u32, x0: u32, y0: u32, rw: u32, rh: u32) -> Vec<u8> {
-        let mut out = Vec::with_capacity((rw * rh * 4) as usize);
-        for y in y0..y0 + rh {
-            for x in x0..x0 + rw {
-                let src = ((y * w + x) as usize) * 4;
-                out.extend_from_slice(&data[src..src + 4]);
-            }
-        }
-        out
-    }
-
     fn window_at(data: &[u8], w: u32, h: u32, x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<u8> {
         let ww = (x1 - x0) as u32;
         let wh = (y1 - y0) as u32;
@@ -703,48 +639,28 @@ mod tests {
         out
     }
 
-    /// The original direct 2D coverage average, kept as the reference the
-    /// separable kernel must reproduce. `sample` returns NaN out of bounds.
-    #[allow(clippy::too_many_arguments)]
-    fn reference_box(
-        sample: impl Fn(i64, i64) -> f32,
-        origin_x: f64,
-        origin_y: f64,
-        step_x: f64,
-        step_y: f64,
-        dst_w: usize,
-        dst_h: usize,
-    ) -> Vec<f32> {
-        let mut out = Vec::with_capacity(dst_w * dst_h);
-        for dy in 0..dst_h {
-            let y0 = origin_y + dy as f64 * step_y;
-            let y1 = origin_y + (dy + 1) as f64 * step_y;
-            for dx in 0..dst_w {
-                let x0 = origin_x + dx as f64 * step_x;
-                let x1 = origin_x + (dx + 1) as f64 * step_x;
-                let (mut sum, mut weight) = (0.0f64, 0.0f64);
-                for sy in y0.floor() as i64..y1.ceil() as i64 {
-                    let wy = (y1.min((sy + 1) as f64) - y0.max(sy as f64)).max(0.0);
-                    for sx in x0.floor() as i64..x1.ceil() as i64 {
-                        let wx = (x1.min((sx + 1) as f64) - x0.max(sx as f64)).max(0.0);
-                        if wx <= 0.0 || wy <= 0.0 {
-                            continue;
-                        }
-                        let v = sample(sx, sy);
-                        if !v.is_nan() {
-                            sum += v as f64 * wx * wy;
-                            weight += wx * wy;
-                        }
-                    }
+    /// Direct 2D reference: the tent of level `lod` centred on level-0
+    /// vertex `(vx, vy) * 2^lod`, NaN-aware, over `sample` (NaN out of
+    /// bounds).
+    fn reference_vertex(sample: &impl Fn(i64, i64) -> f32, lod: u8, vx: i64, vy: i64) -> f32 {
+        let step = 1i64 << lod;
+        let (cx, cy) = (vx * step, vy * step);
+        let (mut sum, mut weight) = (0.0f64, 0.0f64);
+        for sy in cy - step + 1..cy + step {
+            for sx in cx - step + 1..cx + step {
+                let w = tent_weight(lod, sx - cx) * tent_weight(lod, sy - cy);
+                let v = sample(sx, sy);
+                if !v.is_nan() {
+                    sum += v as f64 * w;
+                    weight += w;
                 }
-                out.push(if weight > 0.0 {
-                    (sum / weight) as f32
-                } else {
-                    f32::NAN
-                });
             }
         }
-        out
+        if weight > 0.0 {
+            (sum / weight) as f32
+        } else {
+            f32::NAN
+        }
     }
 
     /// Pseudo-random terrain-like grid with NaN holes (single pixels and
@@ -781,44 +697,73 @@ mod tests {
                 "{what}: hole mismatch at {i} ({a} vs {b})"
             );
             if !b.is_nan() {
-                let tol = 1e-6 * b.abs().max(1.0);
+                let tol = 1e-5 * b.abs().max(1.0);
                 assert!((a - b).abs() <= tol, "{what}: sample {i} got {a}, want {b}");
             }
         }
     }
 
+    fn sampler(data: &[u8], w: u32, h: u32) -> impl Fn(i64, i64) -> f32 + '_ {
+        move |x, y| {
+            if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
+                f32::NAN
+            } else {
+                at(data, w, x as u32, y as u32)
+            }
+        }
+    }
+
     #[test]
-    fn separable_resample_matches_reference() {
-        for (seed, (sw, sh, dw, dh)) in [
-            (250, 120, 117, 53),
-            (250, 120, 250, 120),
-            (64, 64, 7, 3),
-            (60, 60, 28, 28),
-            (37, 41, 37 * 2, 41 * 3), // upsampling
-            (100, 80, 1, 1),
-            (9, 200, 4, 31),
+    fn tent_equals_cascaded_binomial() {
+        // [1 2 1] / 4 applied k times with decimation, expressed on level 0:
+        // K_k(d) = sum_j h[j] K_{k-1}(d - j * 2^(k-1)).
+        let mut kernel = vec![1.0f64]; // K_0, radius 0
+        for lod in 1..=6u8 {
+            let half = 1i64 << (lod - 1);
+            let prev_r = half - 1;
+            let r = 2 * half - 1;
+            let prev_at = |d: i64| -> f64 {
+                if d.abs() > prev_r {
+                    0.0
+                } else {
+                    kernel[(d + prev_r) as usize]
+                }
+            };
+            let next: Vec<f64> = (-r..=r)
+                .map(|d| 0.25 * prev_at(d + half) + 0.5 * prev_at(d) + 0.25 * prev_at(d - half))
+                .collect();
+            for (i, &w) in next.iter().enumerate() {
+                assert_eq!(w, tent_weight(lod, i as i64 - r), "lod {lod} offset {i}");
+            }
+            assert_eq!(next.iter().sum::<f64>(), 1.0);
+            kernel = next;
+        }
+    }
+
+    #[test]
+    fn separable_downsample_matches_reference() {
+        for (seed, (w, h)) in [
+            (250u32, 120u32),
+            (64, 64),
+            (37, 41),
+            (9, 200),
+            (1, 1),
+            (2, 3),
         ]
         .into_iter()
         .enumerate()
         {
-            let data = noisy_grid(sw, sh, seed as u32 + 1);
-            let got = resample(&data, sw, sh, dw, dh).unwrap();
-            let want = reference_box(
-                |x, y| {
-                    if x < 0 || y < 0 || x >= sw as i64 || y >= sh as i64 {
-                        f32::NAN
-                    } else {
-                        at(&data, sw, x as u32, y as u32)
-                    }
-                },
-                0.0,
-                0.0,
-                sw as f64 / dw as f64,
-                sh as f64 / dh as f64,
-                dw as usize,
-                dh as usize,
-            );
-            assert_close(&got, &want, &format!("{sw}x{sh} -> {dw}x{dh}"));
+            let data = noisy_grid(w, h, seed as u32 + 1);
+            let sample = sampler(&data, w, h);
+            for lod in 0..=4u8 {
+                let (got, gw, gh) = downsample(&data, w, h, lod).unwrap();
+                assert_eq!((gw, gh), (level_extent(w, lod), level_extent(h, lod)));
+                let want: Vec<f32> = (0..gh as i64)
+                    .flat_map(|vy| (0..gw as i64).map(move |vx| (vx, vy)))
+                    .map(|(vx, vy)| reference_vertex(&sample, lod, vx, vy))
+                    .collect();
+                assert_close(&got, &want, &format!("{w}x{h} lod {lod}"));
+            }
         }
     }
 
@@ -826,31 +771,28 @@ mod tests {
     fn separable_tile_matches_reference() {
         let (w, h) = (230u32, 170u32);
         let data = noisy_grid(w, h, 99);
-        let sample = |x: i64, y: i64| {
-            if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
-                f32::NAN
-            } else {
-                at(&data, w, x as u32, y as u32)
-            }
-        };
+        let sample = sampler(&data, w, h);
 
-        for (stored0, border) in [(64u32, 4u8), (64, 3), (32, 0), (64, 7)] {
-            let geom = TileGeometry::new(stored0, border);
-            let logical0 = stored0 - border as u32;
+        for (stored, border) in [(32u32, 4u8), (16, 2), (64, 8)] {
+            let geom = TileGeometry::new(stored, border);
+            let logical = stored - border as u32;
+            let left = i64::from(border / 2);
             for lod in 0..=3u8 {
-                let Ok(p) = tile_window_params(0, 0, stored0, border, lod) else {
-                    continue;
-                };
-                let side = p.stored as usize;
-                for ty in 0..h.div_ceil(logical0) {
-                    for tx in 0..w.div_ceil(logical0) {
-                        let p = tile_window_params(tx, ty, stored0, border, lod).unwrap();
-                        let want = reference_box(sample, p.src_x0, p.src_y0, p.s, p.s, side, side);
+                let count_x = w.div_ceil(logical).div_ceil(1 << lod);
+                let count_y = h.div_ceil(logical).div_ceil(1 << lod);
+                for ty in 0..count_y {
+                    for tx in 0..count_x {
+                        let fx = i64::from(tx * logical) - left;
+                        let fy = i64::from(ty * logical) - left;
+                        let want: Vec<f32> = (0..stored as i64)
+                            .flat_map(|sy| (0..stored as i64).map(move |sx| (sx, sy)))
+                            .map(|(sx, sy)| reference_vertex(&sample, lod, fx + sx, fy + sy))
+                            .collect();
                         let got = geom.resample_tile(&data, w, h, tx, ty, lod).unwrap();
                         assert_close(
                             &got,
                             &want,
-                            &format!("{stored0}/{border} lod {lod} tile ({tx},{ty})"),
+                            &format!("{stored}/{border} lod {lod} tile ({tx},{ty})"),
                         );
                     }
                 }
@@ -859,147 +801,69 @@ mod tests {
     }
 
     #[test]
-    fn resample_identity_copies_grid() {
-        let (w, h) = (8, 6);
-        let data = grid(w, h);
-        let out = resample(&data, w, h, w, h).unwrap();
-        assert_eq!(out, data);
-    }
-
-    #[test]
-    fn resample_averages_a_block() {
-        // 2x2 -> 1x1 averages all four samples.
-        let data: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
-            .into_iter()
+    fn coarse_vertices_sit_on_the_fine_lattice() {
+        // A symmetric kernel reproduces a linear ramp exactly away from the
+        // edges, so a coarse vertex equals the level-0 sample it sits on.
+        let (w, h) = (129u32, 97u32);
+        let ramp = |x: u32, y: u32| 3.0 * x as f32 - 2.0 * y as f32 + 7.0;
+        let data: Vec<u8> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| ramp(x, y)))
             .flat_map(f32::to_le_bytes)
             .collect();
-        let out = resample(&data, 2, 2, 1, 1).unwrap();
-        let v = f32::from_le_bytes(out[0..4].try_into().unwrap());
-        assert_eq!(v, 2.5);
-    }
-
-    #[test]
-    fn resample_skips_nan_holes() {
-        let data: Vec<u8> = [f32::NAN, 2.0f32, 3.0, 4.0]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        let out = resample(&data, 2, 2, 1, 1).unwrap();
-        let v = f32::from_le_bytes(out[0..4].try_into().unwrap());
-        assert_eq!(v, 3.0); // (2 + 3 + 4) / 3
-    }
-
-    #[test]
-    fn resample_all_nan_stays_nan() {
-        let data: Vec<u8> = [f32::NAN; 4]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        let out = resample(&data, 2, 2, 1, 1).unwrap();
-        let v = f32::from_le_bytes(out[0..4].try_into().unwrap());
-        assert!(v.is_nan());
-    }
-
-    #[test]
-    fn resample_constant_grid_stays_constant() {
-        let (w, h) = (16u32, 16u32);
-        let data: Vec<u8> = (0..w * h).flat_map(|_| 7.5f32.to_le_bytes()).collect();
-        let out = resample(&data, w, h, 4, 4).unwrap();
-        for i in (0..out.len()).step_by(4) {
-            let v = f32::from_le_bytes(out[i..i + 4].try_into().unwrap());
-            assert_eq!(v, 7.5);
+        for lod in 1..=4u8 {
+            let step = 1u32 << lod;
+            let (level, gw, gh) = downsample(&data, w, h, lod).unwrap();
+            for vy in 0..gh {
+                for vx in 0..gw {
+                    let (x0, y0) = (vx * step, vy * step);
+                    if x0 < step || y0 < step || x0 + step > w || y0 + step > h {
+                        continue; // kernel clipped by the map edge
+                    }
+                    let got = at(&level, gw, vx, vy);
+                    assert!(
+                        (got - ramp(x0, y0)).abs() < 1e-3,
+                        "lod {lod} vertex ({vx},{vy}): got {got}, want {}",
+                        ramp(x0, y0)
+                    );
+                }
+            }
         }
     }
 
     #[test]
-    fn resample_rejects_bad_input() {
-        assert!(resample(&grid(4, 4), 4, 5, 2, 2).is_err());
-        assert!(resample(&[], 0, 4, 2, 2).is_err());
-        assert!(resample(&grid(4, 4), 4, 4, 0, 2).is_err());
-    }
-
-    #[test]
-    fn pad_fills_nan_and_copies() {
-        let (w, h) = (2u32, 2u32);
+    fn last_vertex_reaches_the_map_edge() {
+        // 100 samples: level 2 has ceil(99 / 4) + 1 = 26 vertices; the last
+        // one sits at level-0 x = 100, past the edge, but its kernel reaches
+        // samples 97..=99 so it carries data.
+        let (w, h) = (100u32, 5u32);
         let data = grid(w, h);
-        let out = pad(&data, w, h, 4, 3).unwrap();
-        assert_eq!(out.len(), 4 * 3 * 4);
-        assert_eq!(at(&out, 4, 0, 0), at(&data, w, 0, 0));
-        assert_eq!(at(&out, 4, 1, 1), at(&data, w, 1, 1));
-        assert!(at(&out, 4, 2, 0).is_nan());
-        assert!(at(&out, 4, 0, 2).is_nan());
-        assert!(at(&out, 4, 3, 2).is_nan());
-    }
-
-    #[test]
-    fn pad_then_resample_anchors_tiles_to_level0_rectangles() {
-        // gw0 = 1000 is not a multiple of logical0 = 60. Without padding the
-        // global resample drifts per tile; with padding every LOD tile
-        // resamples from its own level-0 rectangle [tx*60, (tx+1)*60).
-        let (w, h) = (1000u32, 1000u32);
-        let data = grid(w, h);
-        let stored0 = 64u32;
-        let border = 4u8;
-        let logical0 = stored0 - border as u32; // 60
-        let count = w.div_ceil(logical0); // 17
-        let pad_w = count * logical0;
-        let padded = pad(&data, w, h, pad_w, pad_w).unwrap();
-
-        for lod in 1..=2u8 {
-            let stored = stored0 >> lod;
-            let logical = stored - border as u32;
-            let gw = count * logical;
-            let level = resample(&padded, pad_w, pad_w, gw, gw).unwrap();
-            for tx in [0u32, 8, 16] {
-                let src_region = region(&padded, pad_w, tx * logical0, 0, logical0, logical0);
-                let expected = resample(&src_region, logical0, logical0, logical, logical).unwrap();
-                let tile = extract_tile(&level, gw, gw, tx, 0, stored, border).unwrap();
-                let left = (border / 2) as u32;
-                for y in 0..logical {
-                    for x in 0..logical {
-                        let ti = (((y + left) * stored + (x + left)) * 4) as usize;
-                        let ei = ((y * logical + x) * 4) as usize;
-                        let a = f32::from_le_bytes(tile[ti..ti + 4].try_into().unwrap());
-                        let b = f32::from_le_bytes(expected[ei..ei + 4].try_into().unwrap());
-                        assert!(
-                            (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-3,
-                            "lod {lod} tile {tx} local ({x},{y}): got {a}, expected {b}"
-                        );
-                    }
-                }
-            }
+        let (level, gw, gh) = downsample(&data, w, h, 2).unwrap();
+        assert_eq!((gw, gh), (26, 2));
+        for vy in 0..gh {
+            assert!(!at(&level, gw, gw - 1, vy).is_nan());
         }
     }
 
     #[test]
     fn resample_tile_matches_global_path() {
         let (w, h) = (100u32, 80u32);
-        let data = grid(w, h);
-        let stored0 = 64u32;
-        let border = 4u8;
-        let logical0 = stored0 - border as u32; // 60
-        let count_x = w.div_ceil(logical0);
-        let count_y = h.div_ceil(logical0);
-        let pad_w = count_x * logical0;
-        let pad_h = count_y * logical0;
-        let padded = pad(&data, w, h, pad_w, pad_h).unwrap();
+        let data = noisy_grid(w, h, 5);
+        let geom = TileGeometry::new(32, 4);
+        let logical = 28u32;
 
-        for lod in 0..=2u8 {
-            let stored = stored0 >> lod;
-            let logical = stored - border as u32;
-            let gw = count_x * logical;
-            let gh = count_y * logical;
-            let level = resample(&padded, pad_w, pad_h, gw, gh).unwrap();
-            for ty in 0..count_y {
-                for tx in 0..count_x {
-                    let from_global = extract_tile(&level, gw, gh, tx, ty, stored, border).unwrap();
-                    let from_tile = TileGeometry::new(stored0, border)
-                        .resample_tile(&data, w, h, tx, ty, lod)
-                        .unwrap();
+        for lod in 0..=3u8 {
+            let (level, gw, gh) = downsample(&data, w, h, lod).unwrap();
+            for ty in 0..h.div_ceil(logical).div_ceil(1 << lod) {
+                for tx in 0..w.div_ceil(logical).div_ceil(1 << lod) {
+                    let from_global = geom.extract_tile(&level, gw, gh, tx, ty).unwrap();
+                    let from_tile = geom.resample_tile(&data, w, h, tx, ty, lod).unwrap();
                     assert_eq!(from_global.len(), from_tile.len());
                     for i in (0..from_global.len()).step_by(4) {
                         let a = f32::from_le_bytes(from_global[i..i + 4].try_into().unwrap());
                         let b = f32::from_le_bytes(from_tile[i..i + 4].try_into().unwrap());
+                        // Vertices outside `level_extent` are NaN in the
+                        // global path; their kernels miss the map entirely,
+                        // so the tile path gives NaN there too.
                         assert!(
                             (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-3,
                             "lod {lod} tile ({tx},{ty}) pixel {}: got {a}, expected {b}",
@@ -1014,17 +878,13 @@ mod tests {
     #[test]
     fn resample_tile_variants_are_identical() {
         let (w, h) = (100u32, 80u32);
-        let data = grid(w, h);
-        let stored0 = 64u32;
-        let border = 4u8;
-        let logical0 = stored0 - border as u32;
-        let count_x = w.div_ceil(logical0);
-        let count_y = h.div_ceil(logical0);
-        let geom = TileGeometry::new(stored0, border);
+        let data = noisy_grid(w, h, 11);
+        let geom = TileGeometry::new(32, 4);
+        let logical = 28u32;
 
-        for lod in 0..=2u8 {
-            for ty in 0..count_y {
-                for tx in 0..count_x {
+        for lod in 0..=3u8 {
+            for ty in 0..h.div_ceil(logical).div_ceil(1 << lod) {
+                for tx in 0..w.div_ceil(logical).div_ceil(1 << lod) {
                     let full = geom.resample_tile(&data, w, h, tx, ty, lod).unwrap();
                     let from_closure = geom
                         .resample_tile_from(
@@ -1060,12 +920,95 @@ mod tests {
     }
 
     #[test]
+    fn level0_is_an_exact_copy() {
+        let (w, h) = (8, 6);
+        let data = noisy_grid(w, h, 3);
+        let (out, gw, gh) = downsample(&data, w, h, 0).unwrap();
+        assert_eq!((gw, gh), (w, h));
+        for (a, b) in out.as_chunks::<4>().0.iter().zip(data.as_chunks::<4>().0) {
+            let (a, b) = (f32::from_le_bytes(*a), f32::from_le_bytes(*b));
+            assert!(a == b || (a.is_nan() && b.is_nan()));
+        }
+    }
+
+    #[test]
+    fn downsample_weights_a_vertex_and_its_neighbours() {
+        // 3x3 -> level 1 vertex (0, 0) sees samples 0..=1 per axis with
+        // weights (2, 1) / 4: (4*1 + 2*2 + 2*4 + 1*5) / 9 = 21 / 9.
+        let data: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let (out, gw, gh) = downsample(&data, 3, 3, 1).unwrap();
+        assert_eq!((gw, gh), (2, 2));
+        assert!((at(&out, 2, 0, 0) - 21.0 / 9.0).abs() < 1e-6);
+        // Vertex (1, 1) sits on sample (2, 2) = 9 and sees 5, 6, 8 with
+        // weights 1, 2, 2 against 4: (5 + 12 + 16 + 36) / 9.
+        assert!((at(&out, 2, 1, 1) - 69.0 / 9.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn downsample_skips_nan_holes() {
+        let mut values = [5.0f32; 9];
+        values[4] = f32::NAN; // the centre
+        let data: Vec<u8> = values.into_iter().flat_map(f32::to_le_bytes).collect();
+        let (out, _, _) = downsample(&data, 3, 3, 1).unwrap();
+        // Vertex (1, 1) sits on sample (2, 2), not on the hole.
+        assert_eq!(at(&out, 2, 1, 1), 5.0);
+        // Vertex (0, 0) has the hole in its kernel but other samples too.
+        assert_eq!(at(&out, 2, 0, 0), 5.0);
+    }
+
+    #[test]
+    fn downsample_all_nan_stays_nan() {
+        let data: Vec<u8> = [f32::NAN; 16]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let (out, _, _) = downsample(&data, 4, 4, 1).unwrap();
+        assert!(
+            out.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|c| f32::from_le_bytes(*c).is_nan())
+        );
+    }
+
+    #[test]
+    fn downsample_constant_grid_stays_constant() {
+        let (w, h) = (17u32, 16u32);
+        let data: Vec<u8> = (0..w * h).flat_map(|_| 7.5f32.to_le_bytes()).collect();
+        for lod in 1..=3 {
+            let (out, _, _) = downsample(&data, w, h, lod).unwrap();
+            for c in out.as_chunks::<4>().0 {
+                assert_eq!(f32::from_le_bytes(*c), 7.5);
+            }
+        }
+    }
+
+    #[test]
+    fn downsample_rejects_bad_input() {
+        assert!(downsample(&grid(4, 4), 4, 5, 1).is_err());
+        assert!(downsample(&[], 0, 4, 1).is_err());
+        assert!(downsample(&grid(4, 4), 4, 4, MAX_LOD + 1).is_err());
+    }
+
+    #[test]
+    fn source_bounds_cover_the_kernel() {
+        let geom = TileGeometry::new(16, 2);
+        // Level 0, tile 0: vertices -1..15, no kernel widening.
+        assert_eq!(geom.source_bounds(0, 0, 0).unwrap(), (-1, 15, -1, 15));
+        // Level 2, tile 1: vertices 13..29 -> level-0 52..=112, radius 3.
+        assert_eq!(geom.source_bounds(1, 1, 2).unwrap(), (49, 116, 49, 116));
+    }
+
+    #[test]
     fn geometry_extract_tile_matches_free_function() {
         let (w, h) = (40u32, 30u32);
         let data = grid(w, h);
-        let geom = TileGeometry::new(32, 4);
+        let geom = TileGeometry::new(16, 4);
         assert_eq!(
-            geom.extract_tile(&data, w, h, 1, 0, 1).unwrap(),
+            geom.extract_tile(&data, w, h, 1, 0).unwrap(),
             extract_tile(&data, w, h, 1, 0, 16, 4).unwrap()
         );
     }
@@ -1094,19 +1037,12 @@ mod tests {
         // core and border - left = 2 after; the extra odd pixel goes after.
         let tile = extract_tile(&data, w, h, 0, 0, 16, 3).unwrap();
         assert_eq!(tile.len(), 16 * 16 * 4);
-        // Left halo (local 0, y=1) is one level pixel before x=0 -> NaN.
         assert!(at(&tile, 16, 0, 1).is_nan());
-        // Top halo (x=1, local 0) is one level pixel before y=0 -> NaN.
         assert!(at(&tile, 16, 1, 0).is_nan());
-        // Core origin (local 1, y=1) is level pixel (0, 0).
         assert_eq!(at(&tile, 16, 1, 1), at(&data, w, 0, 0));
-        // Core spans 13 px: local 13 maps to level x = 12.
         assert_eq!(at(&tile, 16, 13, 1), at(&data, w, 12, 0));
-        // Halo after starts at local 14: level x = 13 (extra odd pixel).
         assert_eq!(at(&tile, 16, 14, 1), at(&data, w, 13, 0));
-        // Second halo pixel after: level x = 14.
         assert_eq!(at(&tile, 16, 15, 1), at(&data, w, 14, 0));
-        // Same split on the y axis: the extra halo pixel goes to the bottom.
         assert_eq!(at(&tile, 16, 1, 14), at(&data, w, 0, 13));
         assert_eq!(at(&tile, 16, 1, 15), at(&data, w, 0, 14));
     }
