@@ -4,13 +4,16 @@
 //! `compressed_data[name]` inside an `MResource`. It does not parse the
 //! surrounding Godot `.res` text wrapper.
 //!
-//! It also provides a tiled heightmap container with LOD levels
-//! ([`TileWriter`] / [`TileReader`]); see [`TileWriter`] for the layout.
+//! It also provides a tiled heightmap container whose LOD levels form a
+//! CDLOD-style quadtree with conservative node bounds ([`TileWriter`] /
+//! [`TileReader`]); see [`Metadata`] for the geometry and [`TileWriter`] for
+//! the layout.
 //!
 //! Heightmaps are quantized with QTQ: every decoded sample is within the
 //! requested `accuracy` of its input (up to f32 rounding), and the output
 //! stays decodable by the upstream Godot plugin.
 
+mod bounds;
 mod compress;
 mod decode;
 mod encode;
@@ -25,10 +28,11 @@ mod metadata;
 mod qtq;
 mod tiles;
 
+pub use bounds::{NodeBounds, decode_bounds};
 pub use decode::{DecodedImage, decode};
 pub use encode::{EncodeOptions, encode, encode_heightmap, encode_heightmap_f32};
 pub use format::{Compress, FileCompress, Format, MAX_LOD, MAX_TILE_SIZE, MIN_TILE_SIZE};
-pub use lod::{GridWindow, TileGeometry, extract_tile, pad, resample};
+pub use lod::{GridWindow, TileGeometry, downsample, extract_tile};
 pub use metadata::{LevelInfo, Metadata, read_metadata, write_metadata};
 pub use tiles::{DecodedTile, TileOptions, TileReader, TileWriter, decode_tile};
 

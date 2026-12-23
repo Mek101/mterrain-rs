@@ -135,11 +135,18 @@ impl FileCompress {
 /// Magic for the tiled metadata blob ("MTIL" interpreted little-endian).
 pub const METADATA_MAGIC: u32 = 0x4C49_544D;
 /// Metadata blob format version.
-pub const METADATA_VERSION: u8 = 3;
-/// Highest LOD exponent representable in the metadata `lod_mask` (u16).
+pub const METADATA_VERSION: u8 = 4;
+/// Highest LOD exponent a table may store; a table holds at most
+/// `MAX_LOD + 1` levels.
 pub const MAX_LOD: u8 = 15;
 /// Fixed size in bytes of the tiled metadata blob (blob 0).
 pub const METADATA_SIZE: usize = 48;
+/// Blob index of the node-bounds blob.
+pub const BOUNDS_BLOB: usize = 1;
+/// Blob index of the first tile record (level 0, tile `(0, 0)`).
+pub const FIRST_TILE_BLOB: usize = 2;
+/// Bytes per node in the bounds blob: `f32` min then `f32` max.
+pub const BOUNDS_NODE_SIZE: usize = 8;
 /// Fixed size in bytes of a per-tile clear header.
 pub const TILE_HEADER_SIZE: usize = 14;
 /// Minimum tile width/height in pixels (8 is unsafe for FLATTEN).
@@ -147,5 +154,8 @@ pub const MIN_TILE_SIZE: u32 = 16;
 /// Maximum tile width/height in pixels for the tiled format. This keeps raw
 /// tiles at 64 MiB and all current QTQ 32-bit size arithmetic in range.
 pub const MAX_TILE_SIZE: u32 = 4096;
-/// Row-major tile layout id.
-pub const TILE_LAYOUT_ROW_MAJOR: u8 = 0;
+/// Quadtree tile layout id: constant stored side, tile counts halving per
+/// level, row-major within a level.
+pub const TILE_LAYOUT_QUADTREE: u8 = 1;
+/// LOD filter id: vertex-centred tent (cascaded `[1 2 1] / 4`) from level 0.
+pub const LOD_FILTER_TENT: u8 = 1;

@@ -206,10 +206,13 @@ fn tiles_honor_accuracy() {
     let accuracy = 0.05;
     let data = terrain(&mut rng, w.max(h), 40.0, true);
     let at = |x: u32, y: u32| data[(y * w.max(h) + x) as usize];
+    // 32-pixel tiles with a 2-pixel halo: a 30-sample core, one halo sample
+    // on each side.
     let opts = TileOptions {
         stored_side: 32,
+        border: 2,
         accuracy,
-        lod_levels: vec![0],
+        lod_count: Some(1),
         ..Default::default()
     };
     let mut writer = TileWriter::new(Cursor::new(Vec::new()), w, h, opts).unwrap();
@@ -219,8 +222,13 @@ fn tiles_honor_accuracy() {
         for tx in 0..meta.count_x {
             let tile: Vec<f32> = (0..32 * 32)
                 .map(|i| {
-                    let (x, y) = (tx * 32 + i % 32, ty * 32 + i / 32);
-                    if x < w && y < h { at(x, y) } else { f32::NAN }
+                    let x = i64::from(tx * 30 + i % 32) - 1;
+                    let y = i64::from(ty * 30 + i / 32) - 1;
+                    if x >= 0 && y >= 0 && x < i64::from(w) && y < i64::from(h) {
+                        at(x as u32, y as u32)
+                    } else {
+                        f32::NAN
+                    }
                 })
                 .collect();
             writer.add_tile_f32_at(0, tx, ty, &tile).unwrap();
@@ -232,6 +240,17 @@ fn tiles_honor_accuracy() {
     for ((tx, ty), tile) in expected {
         let decoded = reader.read_tile(0, tx, ty).unwrap().to_f32_vec();
         check(&tile, &decoded, accuracy, &format!("tile ({tx},{ty})"));
+
+        // The node bound covers the decoded mesh samples (core + edge).
+        let (lo, hi) = reader.bounds().get(0, tx, ty).unwrap();
+        for y in 1..=31 {
+            for &v in &decoded[y * 32 + 1..=y * 32 + 31] {
+                assert!(
+                    v.is_nan() || (lo <= v && v <= hi),
+                    "tile ({tx},{ty}): {v} outside bound [{lo}, {hi}]"
+                );
+            }
+        }
     }
 }
 
