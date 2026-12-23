@@ -179,8 +179,8 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         }
 
         let logical = options.logical_size();
-        let count_x = width.div_ceil(logical);
-        let count_y = height.div_ceil(logical);
+        let count_x = metadata::level0_tile_count(width, logical);
+        let count_y = metadata::level0_tile_count(height, logical);
         let metadata = Metadata {
             count_x,
             count_y,
@@ -1717,5 +1717,63 @@ mod tests {
             table_blobs(&table),
             table_blobs(&encode_table(&data, w, h, &opts))
         );
+    }
+
+    #[test]
+    fn tile_counts_follow_mesh_cells() {
+        // 64/4 tiles have a 60-cell mesh: 61 vertices are exactly one tile,
+        // 62 need a second one.
+        let full = TileOptions {
+            lod_count: None,
+            ..opts_l0(64)
+        };
+        let opts = TileOptions { border: 4, ..full };
+        for (side, count, lods) in [(1u32, 1u32, 1u8), (61, 1, 1), (62, 2, 2), (121, 2, 2)] {
+            let writer =
+                TileWriter::new(Cursor::new(Vec::new()), side, side, opts.clone()).unwrap();
+            let m = writer.metadata();
+            assert_eq!(
+                (m.count_x, m.count_y, m.lod_count),
+                (count, count, lods),
+                "{side}"
+            );
+        }
+        assert!(write_metadata(&metadata((2, 2), (61, 61), 64, 4)).is_err());
+
+        // The single tile of a 61x61 map holds the closing edge vertex in its
+        // halo.
+        let (w, h) = (61u32, 61u32);
+        let data = make_grid(w, h);
+        let blobs = table_blobs(&encode_table(&data, w, h, &opts));
+        let tiles = decode_level0(&blobs);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(local_float(&tiles[0], 62, 62), 120.0 * 0.1);
+        check_level0(&tiles, &data, w, h, 0.0);
+    }
+
+    #[test]
+    fn widened_bounds_stay_finite() {
+        for value in [f32::MAX, -f32::MAX] {
+            let opts = TileOptions {
+                compress_qtq: true,
+                ..opts_l0(16)
+            };
+            let mut writer = TileWriter::new(Cursor::new(Vec::new()), 14, 14, opts).unwrap();
+            writer.add_tile_f32_at(0, 0, 0, &[value; 256]).unwrap();
+            let table = writer.finish().unwrap().into_inner();
+            let reader = TileReader::open(Cursor::new(table), true).unwrap();
+            let (lo, hi) = reader.bounds().get(0, 0, 0).unwrap();
+            assert!(lo.is_finite() && hi.is_finite(), "{value}: ({lo}, {hi})");
+            assert!(lo <= value && value <= hi);
+        }
+    }
+
+    #[test]
+    fn children_of_out_of_range_tiles_are_empty() {
+        let m = lod_metadata();
+        assert_eq!(m.children(0, u32::MAX, 0).next(), None);
+        assert_eq!(m.children(1, u32::MAX, u32::MAX).next(), None);
+        assert_eq!(m.children(u8::MAX, 0, 0).next(), None);
+        assert_eq!(m.parent(u8::MAX, 0, 0), None);
     }
 }

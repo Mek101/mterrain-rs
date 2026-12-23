@@ -24,9 +24,10 @@ use crate::{Error, Result};
 /// Shared metadata stored in blob 0 of a tiled blob-table.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Metadata {
-    /// Tile columns at level 0.
+    /// Tile columns at level 0: `max(1, ceil((grid_width - 1) / logical))`,
+    /// the tiles whose meshes span the map's `grid_width - 1` cells.
     pub count_x: u32,
-    /// Tile rows at level 0.
+    /// Tile rows at level 0 (see `count_x`).
     pub count_y: u32,
     /// Stored tile side length in pixels (power of two), including the halo
     /// border. Constant across levels.
@@ -89,6 +90,14 @@ impl LevelInfo {
     pub fn tile_count(&self) -> usize {
         (self.count_x as usize).saturating_mul(self.count_y as usize)
     }
+}
+
+/// Level-0 tiles needed along an axis of `extent` samples. A tile's mesh
+/// spans `logical` cells (`logical + 1` vertices, the last one shared with
+/// the next tile), so `extent` vertices need `ceil((extent - 1) / logical)`
+/// tiles, and at least one.
+pub(crate) fn level0_tile_count(extent: u32, logical: u32) -> u32 {
+    extent.saturating_sub(1).div_ceil(logical.max(1)).max(1)
 }
 
 /// Number of level-`lod` vertices that carry data from a level-0 axis of
@@ -197,9 +206,15 @@ impl Metadata {
         } else {
             (0, 0)
         };
+        // Check validity before doubling: an out-of-range `tx` could
+        // overflow. In range, `tx < ceil(count / 2^lod)` keeps `2 * tx + 1`
+        // within u32.
         (0..4u32).filter_map(move |q| {
+            if !valid {
+                return None;
+            }
             let (x, y) = (2 * tx + (q & 1), 2 * ty + (q >> 1));
-            (valid && x < cx && y < cy).then_some((x, y))
+            (x < cx && y < cy).then_some((x, y))
         })
     }
 
@@ -336,11 +351,11 @@ pub(crate) fn validate(metadata: &Metadata) -> Result<()> {
     if !metadata.height_offset.is_finite() {
         return Err(Error::BadMetadata("height_offset must be finite".into()));
     }
-    let expected_x = metadata.grid_width.div_ceil(metadata.logical_side());
-    let expected_y = metadata.grid_height.div_ceil(metadata.logical_side());
+    let expected_x = level0_tile_count(metadata.grid_width, metadata.logical_side());
+    let expected_y = level0_tile_count(metadata.grid_height, metadata.logical_side());
     if metadata.count_x != expected_x || metadata.count_y != expected_y {
         return Err(Error::BadMetadata(format!(
-            "tile counts ({}, {}) do not match ceil(grid/logical) = ({}, {})",
+            "tile counts ({}, {}) do not match max(1, ceil((grid - 1) / logical)) = ({}, {})",
             metadata.count_x, metadata.count_y, expected_x, expected_y
         )));
     }

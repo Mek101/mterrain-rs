@@ -108,7 +108,12 @@ impl BoundsBuilder {
         match self.accuracy {
             Some(acc) if !min.is_nan() => {
                 let margin = |v: f32| acc + 8.0 * f32::EPSILON * v.abs().max(1.0);
-                (min - margin(min), max + margin(max))
+                // Clamp to the finite range: decoded heights are finite, and
+                // the reader rejects non-finite bounds.
+                (
+                    (min - margin(min)).max(-f32::MAX),
+                    (max + margin(max)).min(f32::MAX),
+                )
             }
             _ => (min, max),
         }
