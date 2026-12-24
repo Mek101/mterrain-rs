@@ -1,7 +1,7 @@
 //! Tiled heightmap storage: per-tile records and whole-map encode/decode.
 //!
 //! Layout:
-//! - blob 0: 48-byte metadata ([`Metadata`]), which also describes the
+//! - blob 0: 56-byte metadata ([`Metadata`]), which also describes the
 //!   quadtree of LOD levels.
 //! - blob 1: node bounds, one `(min, max)` pair per tile (see
 //!   [`NodeBounds`]).
@@ -166,6 +166,9 @@ pub struct TileWriter<W: std::io::Write + Seek> {
     metadata: Metadata,
     bounds: BoundsBuilder,
     total: u32,
+    /// Running level-0 height range over the added tiles (NaN-aware).
+    height_min: f32,
+    height_max: f32,
 }
 
 impl<W: std::io::Write + Seek> TileWriter<W> {
@@ -191,6 +194,8 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
             vertical_scale: options.vertical_scale,
             horizontal_scale: options.horizontal_scale,
             height_offset: options.height_offset,
+            min_height: f32::NAN,
+            max_height: f32::NAN,
             lod_count: options.resolve_lod_count(count_x, count_y)?,
         };
         metadata::validate(&metadata)?;
@@ -200,10 +205,9 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
             .map_err(|_| Error::InvalidArgument("too many tiles".into()))?;
         let record_count = u32::try_from(FIRST_TILE_BLOB + tile_count)
             .map_err(|_| Error::InvalidArgument("too many table records".into()))?;
-        let mut writer = blob_table::Writer::new(dst, record_count).map_err(table_err)?;
-        writer
-            .add_blob(&metadata::write_metadata(&metadata)?)
-            .map_err(table_err)?;
+        // The metadata blob is written in `finish`, once the whole-map height
+        // range is known.
+        let writer = blob_table::Writer::new(dst, record_count).map_err(table_err)?;
 
         let accuracy = options.compress_qtq.then_some(options.accuracy);
         Ok(Self {
@@ -212,6 +216,8 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
             metadata,
             bounds: BoundsBuilder::new(metadata, accuracy),
             total,
+            height_min: f32::NAN,
+            height_max: f32::NAN,
         })
     }
 
@@ -243,9 +249,15 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
             )));
         }
 
-        let record = self.encode_tile_f32(data)?;
+        let (record, min, max) = self.encode_tile_f32(data)?;
         self.writer.add_blob_at(blob, &record).map_err(table_err)?;
         self.bounds.record(lod, tile_x, tile_y, data);
+        // The global height range describes the level-0 map; coarser levels
+        // are filtered from it and lie within its extremes.
+        if lod == 0 {
+            self.height_min = self.height_min.min(min);
+            self.height_max = self.height_max.max(max);
+        }
 
         Ok(())
     }
@@ -263,7 +275,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
     }
 
     /// Validate a tile payload and encode it into one tile record.
-    fn encode_tile_f32(&self, data: &[f32]) -> Result<Vec<u8>> {
+    fn encode_tile_f32(&self, data: &[f32]) -> Result<(Vec<u8>, f32, f32)> {
         let stored_side = self.options.stored_side;
         let expected = (stored_side as usize) * (stored_side as usize);
         if data.len() != expected {
@@ -278,16 +290,25 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
 
     /// Write the node bounds, finalize the table index and return the sink.
     pub fn finish(mut self) -> Result<W> {
-        // Metadata is written; the bounds slot is still empty.
+        // Only tiles are in; the metadata and bounds slots are still empty.
         let written = self.writer.written();
-        if written != self.total + 1 {
+        if written != self.total {
             return Err(Error::WriterState(format!(
-                "finish called after {} of {} tiles",
-                written.saturating_sub(1),
+                "finish called after {written} of {} tiles",
                 self.total
             )));
         }
 
+        let (min, max) = match self.options.compress_qtq.then_some(self.options.accuracy) {
+            Some(accuracy) => bounds::widen_bounds(self.height_min, self.height_max, accuracy),
+            None => (self.height_min, self.height_max),
+        };
+        self.metadata.min_height = min;
+        self.metadata.max_height = max;
+
+        self.writer
+            .add_blob_at(0, &metadata::write_metadata(&self.metadata)?)
+            .map_err(table_err)?;
         self.writer
             .add_blob_at(BOUNDS_BLOB, &self.bounds.finish())
             .map_err(table_err)?;
@@ -440,7 +461,11 @@ fn validate_tile_flags(flags: u16) -> Result<()> {
     Ok(())
 }
 
-fn encode_tile_floats(floats: &[f32], options: &TileOptions, tile: u32) -> Result<Vec<u8>> {
+fn encode_tile_floats(
+    floats: &[f32],
+    options: &TileOptions,
+    tile: u32,
+) -> Result<(Vec<u8>, f32, f32)> {
     let encoded = heightmap::encode_body(floats, tile, options.accuracy, options.compress_qtq)?;
     let mut flags = encoded.flags;
     let mut body = encoded.body;
@@ -459,7 +484,7 @@ fn encode_tile_floats(floats: &[f32], options: &TileOptions, tile: u32) -> Resul
     record.extend_from_slice(&encoded.min.to_le_bytes());
     record.extend_from_slice(&encoded.max.to_le_bytes());
     record.extend_from_slice(&body);
-    Ok(record)
+    Ok((record, encoded.min, encoded.max))
 }
 
 /// Minimum and maximum possible uncompressed body sizes for a tile. The QTQ
@@ -789,6 +814,8 @@ mod tests {
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
             height_offset: 0.0,
+            min_height: 0.0,
+            max_height: 0.0,
             lod_count: 1,
         }
     }
@@ -803,9 +830,9 @@ mod tests {
     }
 
     #[test]
-    fn tile_reader_rejects_non_48_byte_metadata() {
+    fn tile_reader_rejects_wrong_metadata_length() {
         let mut writer = blob_table::Writer::new(Cursor::new(Vec::new()), 1).unwrap();
-        writer.add_blob(&[0u8; 49]).unwrap();
+        writer.add_blob(&[0u8; METADATA_SIZE + 1]).unwrap();
         let table = writer.finish().unwrap().into_inner();
         assert!(TileReader::open(Cursor::new(table), true).is_err());
     }
@@ -857,18 +884,22 @@ mod tests {
     fn metadata_roundtrip() {
         let m = Metadata {
             vertical_scale: 2.5,
+            min_height: -3.5,
+            max_height: 7.25,
             lod_count: 3,
             ..lod_metadata()
         };
         let bytes = write_metadata(&m).unwrap();
-        assert_eq!(bytes.len(), 48);
+        assert_eq!(bytes.len(), 56);
         assert_eq!(&bytes[0..4], &[0x4D, 0x54, 0x49, 0x4C]);
-        assert_eq!(bytes[4], 4); // metadata version
+        assert_eq!(bytes[4], 5); // metadata version
         assert_eq!(bytes[30], 1); // quadtree layout
         assert_eq!(bytes[31], 4); // border
         assert_eq!(bytes[40], 3); // lod_count
         assert_eq!(bytes[41], 1); // tent filter
-        assert!(bytes[42..48].iter().all(|&b| b == 0));
+        assert_eq!(&bytes[42..46], &(-3.5f32).to_le_bytes());
+        assert_eq!(&bytes[46..50], &7.25f32.to_le_bytes());
+        assert!(bytes[50..56].iter().all(|&b| b == 0));
         assert_eq!(read_metadata(&bytes).unwrap(), m);
     }
 
@@ -895,10 +926,22 @@ mod tests {
             assert!(read_metadata(&bad).is_err(), "lod_count {lod_count}");
         }
 
-        for i in 42..48 {
+        for i in 50..56 {
             let mut reserved = good.clone();
             reserved[i] = 1;
             assert!(read_metadata(&reserved).is_err(), "reserved byte {i}");
+        }
+
+        for (min_height, max_height) in [(2.0, 1.0), (f32::NAN, 1.0), (0.0, f32::INFINITY)] {
+            let m = Metadata {
+                min_height,
+                max_height,
+                ..lod_metadata()
+            };
+            assert!(
+                write_metadata(&m).is_err(),
+                "range ({min_height}, {max_height})"
+            );
         }
 
         for border in [0u8, 3, 64] {
@@ -1384,6 +1427,44 @@ mod tests {
         let reader = TileReader::open(Cursor::new(table), true).unwrap();
         let (lo, hi) = reader.bounds().get(0, 0, 0).unwrap();
         assert!(lo.is_nan() && hi.is_nan());
+        assert!(reader.metadata().min_height.is_nan());
+        assert!(reader.metadata().max_height.is_nan());
+    }
+
+    #[test]
+    fn writer_computes_global_height_range() {
+        let (w, h) = (30u32, 20u32);
+        let data = make_grid(w, h);
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for y in 0..h {
+            for x in 0..w {
+                let v = grid_float(&data, w, x, y);
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+
+        // Raw tiles: the stored range is the exact source min/max.
+        let blobs = table_blobs(&encode_table(&data, w, h, &opts_l0(16)));
+        let meta = read_metadata(&blobs[0]).unwrap();
+        assert_eq!((meta.min_height, meta.max_height), (lo, hi));
+
+        // QTQ: the stored range is widened by accuracy to cover decoded samples.
+        let accuracy = 0.05f32;
+        let opts = TileOptions {
+            stored_side: 32,
+            border: 4,
+            compress_qtq: true,
+            accuracy,
+            ..opts_l0(32)
+        };
+        let blobs = table_blobs(&encode_table(&data, w, h, &opts));
+        let meta = read_metadata(&blobs[0]).unwrap();
+        let margin = |v: f32| accuracy + 8.0 * f32::EPSILON * v.abs().max(1.0);
+        assert_eq!(
+            (meta.min_height, meta.max_height),
+            (lo - margin(lo), hi + margin(hi))
+        );
     }
 
     fn header_only_record(flags: u16) -> Vec<u8> {

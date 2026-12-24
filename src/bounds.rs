@@ -79,6 +79,23 @@ fn union(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
     (a.0.min(b.0), a.1.max(b.1))
 }
 
+/// Widen a non-hole height range by QTQ `accuracy` (plus f32 rounding), so it
+/// covers the decoded samples. An all-hole range (`min` is NaN) is returned
+/// unchanged; the result is clamped to the finite range.
+pub(crate) fn widen_bounds(min: f32, max: f32, accuracy: f32) -> (f32, f32) {
+    if min.is_nan() {
+        return (min, max);
+    }
+
+    let margin = |v: f32| accuracy + 8.0 * f32::EPSILON * v.abs().max(1.0);
+    // Clamp to the finite range: decoded heights are finite, and the reader
+    // rejects non-finite bounds.
+    (
+        (min - margin(min)).max(-f32::MAX),
+        (max + margin(max)).min(f32::MAX),
+    )
+}
+
 /// Collects per-tile statistics while a table is written and folds them
 /// into the bounds blob once every tile is in.
 #[derive(Debug)]
@@ -106,16 +123,8 @@ impl BoundsBuilder {
 
     fn widen(&self, (min, max): (f32, f32)) -> (f32, f32) {
         match self.accuracy {
-            Some(acc) if !min.is_nan() => {
-                let margin = |v: f32| acc + 8.0 * f32::EPSILON * v.abs().max(1.0);
-                // Clamp to the finite range: decoded heights are finite, and
-                // the reader rejects non-finite bounds.
-                (
-                    (min - margin(min)).max(-f32::MAX),
-                    (max + margin(max)).min(f32::MAX),
-                )
-            }
-            _ => (min, max),
+            Some(acc) => widen_bounds(min, max, acc),
+            None => (min, max),
         }
     }
 

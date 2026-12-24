@@ -46,6 +46,13 @@ pub struct Metadata {
     pub horizontal_scale: f32,
     /// Sea-level height in world units.
     pub height_offset: f32,
+    /// Whole-map minimum non-hole height in world units, widened by the
+    /// encoding accuracy (when QTQ is used) so it covers every decoded
+    /// sample. Tiles share this single range so same-LOD neighbours quantize
+    /// identically and meet without cracks. `NaN` when the map is all holes.
+    pub min_height: f32,
+    /// Whole-map maximum non-hole height in world units (see `min_height`).
+    pub max_height: f32,
     /// Number of stored levels: levels `0..lod_count`, contiguous. At most
     /// [`Metadata::max_lod_count`].
     pub lod_count: u8,
@@ -224,7 +231,7 @@ impl Metadata {
     }
 }
 
-/// Serialize `metadata` into the fixed 48-byte blob-0 payload.
+/// Serialize `metadata` into the fixed 56-byte blob-0 payload.
 pub fn write_metadata(metadata: &Metadata) -> Result<Vec<u8>> {
     validate(metadata)?;
     let mut out = vec![0u8; METADATA_SIZE];
@@ -243,7 +250,9 @@ pub fn write_metadata(metadata: &Metadata) -> Result<Vec<u8>> {
     write_f32(&mut out, 36, metadata.height_offset);
     out[40] = metadata.lod_count;
     out[41] = LOD_FILTER_TENT;
-    // Bytes 42..48 are reserved and left zero.
+    write_f32(&mut out, 42, metadata.min_height);
+    write_f32(&mut out, 46, metadata.max_height);
+    // Bytes 50..56 are reserved and left zero.
     Ok(out)
 }
 
@@ -284,7 +293,7 @@ pub fn read_metadata(data: &[u8]) -> Result<Metadata> {
             data[41]
         )));
     }
-    if data[42..METADATA_SIZE].iter().any(|&b| b != 0) {
+    if data[50..METADATA_SIZE].iter().any(|&b| b != 0) {
         return Err(Error::BadMetadata(
             "reserved metadata bytes must be 0".into(),
         ));
@@ -300,6 +309,8 @@ pub fn read_metadata(data: &[u8]) -> Result<Metadata> {
         vertical_scale: read_f32(data, 26),
         horizontal_scale: read_f32(data, 32),
         height_offset: read_f32(data, 36),
+        min_height: read_f32(data, 42),
+        max_height: read_f32(data, 46),
         lod_count: data[40],
     };
     validate(&metadata)?;
@@ -350,6 +361,17 @@ pub(crate) fn validate(metadata: &Metadata) -> Result<()> {
     }
     if !metadata.height_offset.is_finite() {
         return Err(Error::BadMetadata("height_offset must be finite".into()));
+    }
+    let hole = metadata.min_height.is_nan() && metadata.max_height.is_nan();
+    if !hole
+        && !(metadata.min_height.is_finite()
+            && metadata.max_height.is_finite()
+            && metadata.min_height <= metadata.max_height)
+    {
+        return Err(Error::BadMetadata(format!(
+            "global height range ({}, {}) must be finite with min <= max, or both NaN",
+            metadata.min_height, metadata.max_height
+        )));
     }
     let expected_x = level0_tile_count(metadata.grid_width, metadata.logical_side());
     let expected_y = level0_tile_count(metadata.grid_height, metadata.logical_side());
