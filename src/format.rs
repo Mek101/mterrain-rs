@@ -135,12 +135,12 @@ impl FileCompress {
 /// Magic for the tiled metadata blob ("MTIL" interpreted little-endian).
 pub const METADATA_MAGIC: u32 = 0x4C49_544D;
 /// Metadata blob format version.
-pub const METADATA_VERSION: u8 = 4;
+pub const METADATA_VERSION: u8 = 5;
 /// Highest LOD exponent a table may store; a table holds at most
 /// `MAX_LOD + 1` levels.
 pub const MAX_LOD: u8 = 15;
 /// Fixed size in bytes of the tiled metadata blob (blob 0).
-pub const METADATA_SIZE: usize = 48;
+pub const METADATA_SIZE: usize = 56;
 /// Blob index of the node-bounds blob.
 pub const BOUNDS_BLOB: usize = 1;
 /// Blob index of the first tile record (level 0, tile `(0, 0)`).
