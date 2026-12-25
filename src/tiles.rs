@@ -7,7 +7,8 @@
 //!   [`NodeBounds`]).
 //! - blobs 2..N: one tile record each, grouped by LOD level in increasing
 //!   `lod` order and row-major within a level. A tile record is a 14-byte
-//!   clear header followed by the optionally Zstd-compressed body.
+//!   clear header followed by the optionally Zstd-compressed body. A null
+//!   tile (no mesh) is a zero-length blob with `(NaN, NaN)` node bounds.
 
 use std::io::{Read, Seek};
 use std::ops::Range;
@@ -49,7 +50,7 @@ pub struct TileOptions {
     pub vertical_scale: f32,
     /// World units per pixel horizontally, stored in the metadata.
     pub horizontal_scale: f32,
-    /// Sea-level height in world units, stored in the metadata;
+    /// Sea-level height in world units, stored in the metadata.
     pub height_offset: f32,
     /// Number of LOD levels to store (levels `0..n`, contiguous, as CDLOD
     /// needs every level). `None` stores the full quadtree, down to the level
@@ -113,7 +114,7 @@ pub struct DecodedTile {
     pub min_height: f32,
     pub max_height: f32,
     /// Full stored tile as `stored_side * stored_side * 4` little-endian
-    /// f32 bytes.
+    /// f32 bytes; empty for a null tile.
     pub pixels: Vec<u8>,
 }
 
@@ -121,6 +122,11 @@ impl DecodedTile {
     /// Logical tile side size: the unique (non-halo) core of this tile.
     pub fn logical_side(&self) -> u32 {
         self.stored_side.saturating_sub(self.border as u32)
+    }
+
+    /// If this is a null tile.
+    pub fn is_null(&self) -> bool {
+        self.pixels.is_empty()
     }
 
     /// Copy the stored tile out as `stored_side * stored_side` f32 heights
@@ -155,8 +161,9 @@ pub struct TileReader<R> {
 /// with [`crate::TileGeometry`].
 ///
 /// Feed exactly `metadata().all_tile_count()` full tiles, each added by
-/// coordinates with `add_tile_at` / `add_tile_f32_at` in any order and
-/// exactly once, then call `finish`, which also writes the node bounds.
+/// coordinates with `add_tile_at` / `add_tile_f32_at` / `add_null_tile_at`
+/// in any order and exactly once, then call `finish`, which also writes the
+/// node bounds.
 ///
 /// Adding a duplicate tile or calling `finish` early returns
 /// [`Error::WriterState`].
@@ -242,12 +249,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         tile_y: u32,
         data: &[f32],
     ) -> Result<()> {
-        let blob = self.tile_blob(lod, tile_x, tile_y)?;
-        if self.writer.has_blob_at(blob) {
-            return Err(Error::WriterState(format!(
-                "tile ({tile_x}, {tile_y}) of LOD level {lod} has already been written"
-            )));
-        }
+        let blob = self.get_writable_blob(lod, tile_x, tile_y)?;
 
         let (record, min, max) = self.encode_tile_f32(data)?;
         self.writer.add_blob_at(blob, &record).map_err(table_err)?;
@@ -260,6 +262,31 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         }
 
         Ok(())
+    }
+
+    /// Store a null tile at `(lod, tile_x, tile_y)` as a
+    /// zero-length blob (no header, no body), recorded as `(NaN, NaN)` node
+    /// bounds.
+    ///
+    /// A null tile stands for a region with no mesh; its descendants should
+    /// also be null so the conservative node bounds stay `(NaN, NaN)`.
+    pub fn add_null_tile_at(&mut self, lod: u8, tile_x: u32, tile_y: u32) -> Result<()> {
+        let blob = self.get_writable_blob(lod, tile_x, tile_y)?;
+
+        self.writer.add_blob_at(blob, &[]).map_err(table_err)?;
+        self.bounds.record_null(lod, tile_x, tile_y);
+        Ok(())
+    }
+
+    /// Resolve a tile's blob-table slot and reject a tile already written.
+    fn get_writable_blob(&self, lod: u8, tile_x: u32, tile_y: u32) -> Result<usize> {
+        let blob = self.tile_blob(lod, tile_x, tile_y)?;
+        if self.writer.has_blob_at(blob) {
+            return Err(Error::WriterState(format!(
+                "tile ({tile_x}, {tile_y}) of LOD level {lod} has already been written"
+            )));
+        }
+        Ok(blob)
     }
 
     /// Resolve a tile's blob-table slot. Metadata occupies slot 0, so the
@@ -328,6 +355,33 @@ pub fn decode_tile(
     metadata::validate(metadata)?;
 
     let level = locate_tile(metadata, lod, tile_x, tile_y)?.0;
+
+    let width = metadata.stored_side;
+    let logical = width - metadata.border as u32;
+    let x0 = (tile_x as u64) * (logical as u64);
+    let y0 = (tile_y as u64) * (logical as u64);
+    let x1 = ((tile_x as u64 + 1) * (logical as u64)).min(level.grid_width as u64);
+    let y1 = ((tile_y as u64 + 1) * (logical as u64)).min(level.grid_height as u64);
+    let valid_x = (x0 as u32)..(x1 as u32);
+    let valid_y = (y0 as u32)..(y1 as u32);
+
+    // A zero-length blob is a null (fully-underwater) tile: no header, no
+    // body.
+    if record.is_empty() {
+        return Ok(DecodedTile {
+            lod,
+            tile_x,
+            tile_y,
+            stored_side: width,
+            border: metadata.border,
+            valid_x,
+            valid_y,
+            min_height: f32::NAN,
+            max_height: f32::NAN,
+            pixels: Vec::new(),
+        });
+    }
+
     if record.len() < TILE_HEADER_SIZE {
         return Err(Error::TooShort {
             needed: TILE_HEADER_SIZE,
@@ -342,7 +396,6 @@ pub fn decode_tile(
     let max_height = f32::from_le_bytes([record[10], record[11], record[12], record[13]]);
     validate_tile_flags(flags)?;
 
-    let width = metadata.stored_side;
     let (min_body, max_body) = tile_body_bounds(width, flags)?;
     if data_size_before < min_body || data_size_before > max_body {
         return Err(Error::BadDataLength {
@@ -377,14 +430,6 @@ pub fn decode_tile(
         // Raw f32 body: already in output form (length bounded above).
         body
     };
-
-    let logical = width - metadata.border as u32;
-    let x0 = (tile_x as u64) * (logical as u64);
-    let y0 = (tile_y as u64) * (logical as u64);
-    let x1 = ((tile_x as u64 + 1) * (logical as u64)).min(level.grid_width as u64);
-    let y1 = ((tile_y as u64 + 1) * (logical as u64)).min(level.grid_height as u64);
-    let valid_x = (x0 as u32)..(x1 as u32);
-    let valid_y = (y0 as u32)..(y1 as u32);
 
     Ok(DecodedTile {
         lod,
@@ -1856,5 +1901,96 @@ mod tests {
         assert_eq!(m.children(1, u32::MAX, u32::MAX).next(), None);
         assert_eq!(m.children(u8::MAX, 0, 0).next(), None);
         assert_eq!(m.parent(u8::MAX, 0, 0), None);
+    }
+
+    #[test]
+    fn null_tile_roundtrip() {
+        // 28x28 with 16/2 tiles -> 2x2 level-0 tiles.
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 28, 28, opts_l0(16)).unwrap();
+        let tile = vec![0u8; 16 * 16 * 4];
+        writer.add_tile_at(0, 0, 0, &tile).unwrap();
+        writer.add_null_tile_at(0, 1, 0).unwrap();
+        writer.add_tile_at(0, 0, 1, &tile).unwrap();
+        writer.add_tile_at(0, 1, 1, &tile).unwrap();
+        let table = writer.finish().unwrap().into_inner();
+        let blobs = table_blobs(&table);
+
+        // Tile (1, 0) of level 0 is blob 3: a zero-length blob.
+        assert!(blobs[2 + 1].is_empty());
+        // Node 1 of the bounds blob is (NaN, NaN).
+        let bound = &blobs[1][8..16];
+        assert!(f32::from_le_bytes([bound[0], bound[1], bound[2], bound[3]]).is_nan());
+        assert!(f32::from_le_bytes([bound[4], bound[5], bound[6], bound[7]]).is_nan());
+
+        let mut reader = TileReader::open(Cursor::new(table), true).unwrap();
+        let null_tile = reader.read_tile(0, 1, 0).unwrap();
+        assert!(null_tile.pixels.is_empty());
+        assert!(null_tile.min_height.is_nan() && null_tile.max_height.is_nan());
+        assert_eq!(
+            (null_tile.lod, null_tile.tile_x, null_tile.tile_y),
+            (0, 1, 0)
+        );
+        assert_eq!(null_tile.stored_side, 16);
+        let (lo, hi) = reader.bounds().get(0, 1, 0).unwrap();
+        assert!(lo.is_nan() && hi.is_nan());
+        let real = reader.read_tile(0, 0, 0).unwrap();
+        assert_eq!(real.pixels.len(), 16 * 16 * 4);
+    }
+
+    #[test]
+    fn all_null_table_finishes() {
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 14, 14, opts_l0(16)).unwrap();
+        writer.add_null_tile_at(0, 0, 0).unwrap();
+        let table = writer.finish().unwrap().into_inner();
+        let reader = TileReader::open(Cursor::new(table), true).unwrap();
+        assert!(reader.metadata().min_height.is_nan());
+        assert!(reader.metadata().max_height.is_nan());
+        let (lo, hi) = reader.bounds().get(0, 0, 0).unwrap();
+        assert!(lo.is_nan() && hi.is_nan());
+        let tile = reader.read_tile_at(0, 0, 0).unwrap();
+        assert!(tile.pixels.is_empty());
+    }
+
+    #[test]
+    fn decode_tile_accepts_empty_record() {
+        let m = metadata((1, 1), (14, 14), 16, 2);
+        let tile = decode_tile(&[], &m, 0, 0, 0).unwrap();
+        assert!(tile.pixels.is_empty());
+        assert!(tile.min_height.is_nan() && tile.max_height.is_nan());
+    }
+
+    #[test]
+    fn decode_tile_rejects_short_record() {
+        let m = metadata((1, 1), (14, 14), 16, 2);
+        for len in 1..TILE_HEADER_SIZE {
+            let record = vec![0u8; len];
+            assert!(
+                matches!(
+                    decode_tile(&record, &m, 0, 0, 0),
+                    Err(Error::TooShort { .. })
+                ),
+                "length {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn add_null_tile_at_rejects_duplicate_and_bad_coords() {
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 28, 28, opts_l0(16)).unwrap();
+        writer.add_null_tile_at(0, 0, 0).unwrap();
+        assert!(matches!(
+            writer.add_null_tile_at(0, 0, 0),
+            Err(Error::WriterState(_))
+        ));
+        assert!(matches!(
+            writer.add_null_tile_at(0, 2, 0),
+            Err(Error::InvalidArgument(_))
+        ));
+        // The writer remains usable after rejected calls.
+        let tile = vec![0u8; 16 * 16 * 4];
+        writer.add_tile_at(0, 1, 0, &tile).unwrap();
+        writer.add_tile_at(0, 0, 1, &tile).unwrap();
+        writer.add_tile_at(0, 1, 1, &tile).unwrap();
+        assert!(writer.finish().is_ok());
     }
 }
