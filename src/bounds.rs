@@ -158,6 +158,16 @@ impl BoundsBuilder {
         }
     }
 
+    /// Record a null tile: its node bound is `(NaN, NaN)` (no samples; empty
+    /// `own` and quadrant statistics).
+    pub(crate) fn record_null(&mut self, lod: u8, tx: u32, ty: u32) {
+        let Some(node) = self.metadata.node_index(lod, tx, ty) else {
+            return;
+        };
+        self.own[node] = EMPTY;
+        self.quads[node] = [EMPTY; 4];
+    }
+
     /// Fold the recorded statistics bottom-up and serialize the blob.
     pub(crate) fn finish(&self) -> Vec<u8> {
         let m = self.metadata;
