@@ -103,27 +103,47 @@ impl Compress {
     }
 }
 
+/// Default Zstd compression level used when decoding reconstructs a
+/// [`FileCompress`] value or when an explicit level is not supplied.
+pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
+/// Lowest valid Zstd compression level accepted by this crate.
+pub const ZSTD_LEVEL_MIN: i32 = 1;
+/// Highest valid Zstd compression level accepted by this crate.
+pub const ZSTD_LEVEL_MAX: i32 = 22;
+
 /// Second-stage (file) compression, mirroring `MResource::FileCompress`.
+///
+/// The [`FileCompress::Zstd`] variant carries the Zstd compression level
+/// (`1..=22`, see [`ZSTD_LEVEL_MIN`] and [`ZSTD_LEVEL_MAX`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FileCompress {
     #[default]
     None,
-    Zstd,
+    Zstd(i32),
 }
 
 impl FileCompress {
     pub const fn flag(self) -> u16 {
         match self {
             Self::None => 0,
-            Self::Zstd => FLAG_COMPRESSION_ZSTD,
+            Self::Zstd(_) => FLAG_COMPRESSION_ZSTD,
         }
     }
 
     pub const fn from_flags(flags: u16) -> Self {
         if flags & FLAG_COMPRESSION_ZSTD != 0 {
-            Self::Zstd
+            Self::Zstd(DEFAULT_ZSTD_LEVEL)
         } else {
             Self::None
+        }
+    }
+
+    /// The Zstd compression level carried by this value, or `None` for
+    /// [`FileCompress::None`].
+    pub const fn zstd_level(self) -> Option<i32> {
+        match self {
+            Self::None => None,
+            Self::Zstd(level) => Some(level),
         }
     }
 }

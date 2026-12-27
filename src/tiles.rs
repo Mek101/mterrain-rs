@@ -18,9 +18,9 @@ use blob_table::ReadAt;
 use crate::bounds::{self, BoundsBuilder, NodeBounds};
 use crate::compress;
 use crate::format::{
-    BOUNDS_BLOB, FIRST_TILE_BLOB, FLAG_COMPRESSION_QTQ, FLAG_COMPRESSION_ZSTD, FLAG_FLATTEN_OLS,
-    FLATTEN_SECTION_HEADER_SIZE, FLATTEN_SECTION_WIDTH, FileCompress, MAX_TILE_SIZE, METADATA_SIZE,
-    MIN_BLOCK_SIZE, MIN_TILE_SIZE, QTQ_HEADER_SIZE, TILE_HEADER_SIZE,
+    BOUNDS_BLOB, DEFAULT_ZSTD_LEVEL, FIRST_TILE_BLOB, FLAG_COMPRESSION_QTQ, FLAG_COMPRESSION_ZSTD,
+    FLAG_FLATTEN_OLS, FLATTEN_SECTION_HEADER_SIZE, FLATTEN_SECTION_WIDTH, FileCompress,
+    MAX_TILE_SIZE, METADATA_SIZE, MIN_BLOCK_SIZE, MIN_TILE_SIZE, QTQ_HEADER_SIZE, TILE_HEADER_SIZE,
 };
 use crate::heightmap;
 use crate::metadata::{self, LevelInfo, Metadata};
@@ -66,7 +66,7 @@ impl Default for TileOptions {
             border: 2,
             accuracy: 0.02,
             compress_qtq: true,
-            file_compress: FileCompress::Zstd,
+            file_compress: FileCompress::Zstd(DEFAULT_ZSTD_LEVEL),
             vertical_scale: 1.0,
             horizontal_scale: 1.0,
             height_offset: 0.0,
@@ -406,7 +406,11 @@ pub fn decode_tile(
 
     let body = &record[TILE_HEADER_SIZE..];
     let body = if flags & FLAG_COMPRESSION_ZSTD != 0 {
-        let decoded = compress::decompress_limited(body, FileCompress::Zstd, data_size_before)?;
+        let decoded = compress::decompress_limited(
+            body,
+            FileCompress::Zstd(DEFAULT_ZSTD_LEVEL),
+            data_size_before,
+        )?;
         if decoded.len() != data_size_before {
             return Err(Error::BadDataLength {
                 expected: data_size_before,
@@ -474,6 +478,9 @@ fn validate_options(options: &TileOptions) -> Result<()> {
     metadata::check_border(options.border, tile).map_err(Error::InvalidArgument)?;
 
     qtq::validate_accuracy(options.accuracy)?;
+    if let Some(level) = options.file_compress.zstd_level() {
+        compress::validate_zstd_level(level)?;
+    }
     if !(options.vertical_scale.is_finite() && options.vertical_scale > 0.0) {
         return Err(Error::InvalidArgument(
             "vertical_scale must be finite and > 0".into(),
@@ -518,8 +525,8 @@ fn encode_tile_floats(
     // Tiles are at most MAX_TILE_SIZE^2 * 4 = 64 MiB, so this always fits.
     let data_size_before = u32::try_from(body.len())
         .map_err(|_| Error::Unsupported("tile body larger than u32".into()))?;
-    if options.file_compress == FileCompress::Zstd {
-        body = compress::compress(&body, FileCompress::Zstd)?;
+    if let Some(level) = options.file_compress.zstd_level() {
+        body = compress::compress(&body, FileCompress::Zstd(level))?;
         flags |= FLAG_COMPRESSION_ZSTD;
     }
 
@@ -1221,7 +1228,7 @@ mod tests {
                 stored_side: 64,
                 border: 8,
                 compress_qtq: false,
-                file_compress: FileCompress::Zstd,
+                file_compress: FileCompress::Zstd(DEFAULT_ZSTD_LEVEL),
                 ..Default::default()
             },
             0.0,
@@ -1235,7 +1242,7 @@ mod tests {
                 stored_side: 32,
                 border: 4,
                 compress_qtq: true,
-                file_compress: FileCompress::Zstd,
+                file_compress: FileCompress::Zstd(DEFAULT_ZSTD_LEVEL),
                 accuracy: 0.05,
                 ..Default::default()
             },
@@ -1447,7 +1454,7 @@ mod tests {
         let (w, h) = (32u32, 32u32);
         let data = make_grid(w, h);
         let opts = TileOptions {
-            file_compress: FileCompress::Zstd,
+            file_compress: FileCompress::Zstd(DEFAULT_ZSTD_LEVEL),
             ..opts_l0(16)
         };
         let blobs = table_blobs(&encode_table(&data, w, h, &opts));
@@ -1539,7 +1546,7 @@ mod tests {
         let (w, h) = (40u32, 24u32);
         let data = make_grid(w, h);
         let opts = TileOptions {
-            file_compress: FileCompress::Zstd,
+            file_compress: FileCompress::Zstd(DEFAULT_ZSTD_LEVEL),
             ..opts_l0(16)
         };
         let table = encode_table(&data, w, h, &opts);
@@ -1611,7 +1618,7 @@ mod tests {
         data[4 * 7..4 * 8].copy_from_slice(&f32::NAN.to_le_bytes());
         let opts = TileOptions {
             compress_qtq: true,
-            file_compress: FileCompress::Zstd,
+            file_compress: FileCompress::Zstd(DEFAULT_ZSTD_LEVEL),
             accuracy: 0.05,
             ..opts_l0(16)
         };
@@ -1676,7 +1683,7 @@ mod tests {
     fn zstd_raw_blobs() -> Vec<Vec<u8>> {
         let data = make_grid(14, 14);
         let opts = TileOptions {
-            file_compress: FileCompress::Zstd,
+            file_compress: FileCompress::Zstd(DEFAULT_ZSTD_LEVEL),
             ..opts_l0(16)
         };
         table_blobs(&encode_table(&data, 14, 14, &opts))

@@ -2,14 +2,27 @@
 
 use std::io::Read;
 
-use crate::format::FileCompress;
+use crate::format::{FileCompress, ZSTD_LEVEL_MAX, ZSTD_LEVEL_MIN};
 use crate::{Error, Result};
+
+/// Validate a Zstd compression level, accepting only `1..=22`.
+pub(crate) fn validate_zstd_level(level: i32) -> Result<()> {
+    if !(ZSTD_LEVEL_MIN..=ZSTD_LEVEL_MAX).contains(&level) {
+        return Err(Error::InvalidArgument(format!(
+            "zstd compression level {level} must be in {ZSTD_LEVEL_MIN}..={ZSTD_LEVEL_MAX}"
+        )));
+    }
+    Ok(())
+}
 
 /// Compress `data` with the given file-compression algorithm.
 pub fn compress(data: &[u8], method: FileCompress) -> Result<Vec<u8>> {
     match method {
         FileCompress::None => Ok(data.to_vec()),
-        FileCompress::Zstd => Ok(zstd::encode_all(data, 3)?),
+        FileCompress::Zstd(level) => {
+            validate_zstd_level(level)?;
+            Ok(zstd::encode_all(data, level)?)
+        }
     }
 }
 
@@ -23,7 +36,7 @@ pub fn decompress_limited(data: &[u8], method: FileCompress, max_size: usize) ->
             }
             Ok(data.to_vec())
         }
-        FileCompress::Zstd => {
+        FileCompress::Zstd(_) => {
             let frame_size = zstd::zstd_safe::find_frame_compressed_size(data)
                 .map_err(|e| Error::Compression(e.to_string()))?;
             if frame_size != data.len() {
@@ -51,16 +64,24 @@ mod tests {
     #[test]
     fn zstd_roundtrip() {
         let data = b"hello world hello world hello world";
-        let c = compress(data, FileCompress::Zstd).unwrap();
-        let d = decompress_limited(&c, FileCompress::Zstd, data.len()).unwrap();
+        let c = compress(data, FileCompress::Zstd(3)).unwrap();
+        let d = decompress_limited(&c, FileCompress::Zstd(3), data.len()).unwrap();
         assert_eq!(d, data);
+    }
+
+    #[test]
+    fn zstd_level_out_of_range_is_rejected() {
+        let data = b"hello world hello world hello world";
+        for level in [0, 23, -1, 100] {
+            assert!(compress(data, FileCompress::Zstd(level)).is_err());
+        }
     }
 
     #[test]
     fn zstd_trailing_garbage_is_rejected() {
         let data = b"hello world hello world hello world";
-        let mut compressed = compress(data, FileCompress::Zstd).unwrap();
+        let mut compressed = compress(data, FileCompress::Zstd(3)).unwrap();
         compressed.extend_from_slice(&[0xAA, 0xBB]);
-        assert!(decompress_limited(&compressed, FileCompress::Zstd, data.len()).is_err());
+        assert!(decompress_limited(&compressed, FileCompress::Zstd(3), data.len()).is_err());
     }
 }

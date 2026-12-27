@@ -56,7 +56,7 @@ fn roundtrip_png() {
 
 #[test]
 fn roundtrip_file_compression() {
-    let fc = FileCompress::Zstd;
+    let fc = FileCompress::Zstd(3);
     let width = 16u32;
     let format = Format::Rgba8;
     let data = make_bytes((width * width) as usize * format.pixel_size());
@@ -157,7 +157,7 @@ fn heightmap_rejects_two_plus_one_width() {
 
 #[test]
 fn roundtrip_heightmap_file_compression() {
-    for fc in [FileCompress::Zstd] {
+    for fc in [FileCompress::Zstd(3)] {
         let width = 16u32;
         let data = make_heightmap(width, 1.0);
         let options = EncodeOptions {

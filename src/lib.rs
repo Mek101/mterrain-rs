@@ -31,7 +31,10 @@ mod tiles;
 pub use bounds::{NodeBounds, decode_bounds};
 pub use decode::{DecodedImage, decode};
 pub use encode::{EncodeOptions, encode, encode_heightmap, encode_heightmap_f32};
-pub use format::{Compress, FileCompress, Format, MAX_LOD, MAX_TILE_SIZE, MIN_TILE_SIZE};
+pub use format::{
+    Compress, DEFAULT_ZSTD_LEVEL, FileCompress, Format, MAX_LOD, MAX_TILE_SIZE, MIN_TILE_SIZE,
+    ZSTD_LEVEL_MAX, ZSTD_LEVEL_MIN,
+};
 pub use lod::{GridWindow, TileGeometry, downsample, extract_tile};
 pub use metadata::{LevelInfo, Metadata, read_metadata, write_metadata};
 pub use tiles::{DecodedTile, TileOptions, TileReader, TileWriter, decode_tile};

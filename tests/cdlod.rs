@@ -31,7 +31,7 @@ fn quadtree_levels_and_bounds() {
         border: 4,
         accuracy: 0.05,
         compress_qtq: true,
-        file_compress: FileCompress::Zstd,
+        file_compress: FileCompress::Zstd(3),
         horizontal_scale: 0.5,
         ..Default::default()
     };
