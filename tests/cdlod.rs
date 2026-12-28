@@ -44,7 +44,8 @@ fn quadtree_levels_and_bounds() {
                 let tile = geom
                     .resample_tile_from(|x, y| data[y * w as usize + x], w, h, tx, ty, level.lod)
                     .unwrap();
-                writer.add_tile_at(level.lod, tx, ty, &tile).unwrap();
+                let tile = writer.encoder().unwrap().encode_bytes(&tile).unwrap();
+                writer.add_tile_at(level.lod, tx, ty, tile).unwrap();
             }
         }
     }

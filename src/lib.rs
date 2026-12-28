@@ -37,7 +37,9 @@ pub use format::{
 };
 pub use lod::{GridWindow, TileGeometry, downsample, extract_tile};
 pub use metadata::{LevelInfo, Metadata, read_metadata, write_metadata};
-pub use tiles::{DecodedTile, TileOptions, TileReader, TileWriter, decode_tile};
+pub use tiles::{
+    DecodedTile, EncodedTile, TileEncoder, TileOptions, TileReader, TileWriter, decode_tile,
+};
 
 use thiserror::Error;
 

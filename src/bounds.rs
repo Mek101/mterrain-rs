@@ -96,6 +96,44 @@ pub(crate) fn widen_bounds(min: f32, max: f32, accuracy: f32) -> (f32, f32) {
     )
 }
 
+/// Raw (unwidened) height statistics of one tile, computed from its samples
+/// independently of the table so it can run on any thread.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TileStats {
+    own: (f32, f32),
+    quads: [(f32, f32); 4],
+}
+
+impl TileStats {
+    /// Min/max of the stored samples in the inclusive square
+    /// `[x0, x0 + side] x [y0, y0 + side]`.
+    fn region(data: &[f32], stored: usize, x0: usize, y0: usize, side: usize) -> (f32, f32) {
+        let mut acc = EMPTY;
+        for row in data[y0 * stored..].chunks_exact(stored).take(side + 1) {
+            for &v in &row[x0..=x0 + side] {
+                acc = union(acc, (v, v));
+            }
+        }
+        acc
+    }
+
+    /// Statistics of a tile's samples (`stored^2`, row-major) with `border`
+    /// total halo pixels per axis.
+    pub(crate) fn compute(data: &[f32], stored: usize, border: u8) -> Self {
+        let logical = stored - usize::from(border);
+        let left = usize::from(border / 2);
+        let half = logical / 2;
+
+        let own = Self::region(data, stored, left, left, logical);
+        let mut quads = [EMPTY; 4];
+        for (q, slot) in quads.iter_mut().enumerate() {
+            let (qx, qy) = (q & 1, q >> 1);
+            *slot = Self::region(data, stored, left + qx * half, left + qy * half, half);
+        }
+        Self { own, quads }
+    }
+}
+
 /// Collects per-tile statistics while a table is written and folds them
 /// into the bounds blob once every tile is in.
 #[derive(Debug)]
@@ -128,33 +166,14 @@ impl BoundsBuilder {
         }
     }
 
-    /// Min/max of the stored samples in the inclusive square
-    /// `[x0, x0 + side] x [y0, y0 + side]`.
-    fn region(data: &[f32], stored: usize, x0: usize, y0: usize, side: usize) -> (f32, f32) {
-        let mut acc = EMPTY;
-        for row in data[y0 * stored..].chunks_exact(stored).take(side + 1) {
-            for &v in &row[x0..=x0 + side] {
-                acc = union(acc, (v, v));
-            }
-        }
-        acc
-    }
-
-    /// Record a tile's samples (`stored_side^2`, row-major).
-    pub(crate) fn record(&mut self, lod: u8, tx: u32, ty: u32, data: &[f32]) {
+    /// Record a tile's precomputed statistics.
+    pub(crate) fn record(&mut self, lod: u8, tx: u32, ty: u32, stats: &TileStats) {
         let Some(node) = self.metadata.node_index(lod, tx, ty) else {
             return;
         };
-        let stored = self.metadata.stored_side as usize;
-        let logical = self.metadata.logical_side() as usize;
-        let left = usize::from(self.metadata.border / 2);
-        let half = logical / 2;
-
-        self.own[node] = self.widen(Self::region(data, stored, left, left, logical));
+        self.own[node] = self.widen(stats.own);
         for q in 0..4 {
-            let (qx, qy) = (q & 1, q >> 1);
-            let region = Self::region(data, stored, left + qx * half, left + qy * half, half);
-            self.quads[node][q] = self.widen(region);
+            self.quads[node][q] = self.widen(stats.quads[q]);
         }
     }
 

@@ -2,6 +2,8 @@
 
 use std::io::Read;
 
+use zstd::bulk::{self, Compressor};
+
 use crate::format::{FileCompress, ZSTD_LEVEL_MAX, ZSTD_LEVEL_MIN};
 use crate::{Error, Result};
 
@@ -15,20 +17,31 @@ pub(crate) fn validate_zstd_level(level: i32) -> Result<()> {
     Ok(())
 }
 
-/// Compress `data` with the given file-compression algorithm.
-pub fn compress(data: &[u8], method: FileCompress) -> Result<Vec<u8>> {
+/// Build a reusable Zstd compression context for `level`. Reusing one across
+/// many small inputs avoids re-allocating and re-initializing it per call.
+pub(crate) fn new_zstd_compressor(level: i32) -> Result<Compressor<'static>> {
+    validate_zstd_level(level)?;
+    Ok(Compressor::new(level)?)
+}
+
+/// Compress `data` with the given file-compression algorithm (one-shot).
+pub(crate) fn compress(data: &[u8], method: FileCompress) -> Result<Vec<u8>> {
     match method {
         FileCompress::None => Ok(data.to_vec()),
         FileCompress::Zstd(level) => {
             validate_zstd_level(level)?;
-            Ok(zstd::encode_all(data, level)?)
+            Ok(bulk::compress(data, level)?)
         }
     }
 }
 
 /// Decompress one frame while allocating at most `max_size + 1` output bytes.
 /// Returns an error if the decoded output exceeds `max_size`.
-pub fn decompress_limited(data: &[u8], method: FileCompress, max_size: usize) -> Result<Vec<u8>> {
+pub(crate) fn decompress_limited(
+    data: &[u8],
+    method: FileCompress,
+    max_size: usize,
+) -> Result<Vec<u8>> {
     match method {
         FileCompress::None => {
             if data.len() > max_size {
@@ -42,6 +55,7 @@ pub fn decompress_limited(data: &[u8], method: FileCompress, max_size: usize) ->
             if frame_size != data.len() {
                 return Err(Error::Compression("trailing bytes after Zstd frame".into()));
             }
+
             let decoder = zstd::stream::read::Decoder::new(data)?.single_frame();
             let limit = (max_size as u64).saturating_add(1);
             let mut limited = decoder.take(limit);
@@ -52,6 +66,7 @@ pub fn decompress_limited(data: &[u8], method: FileCompress, max_size: usize) ->
                     "Zstd output exceeds declared size {max_size}"
                 )));
             }
+
             Ok(out)
         }
     }

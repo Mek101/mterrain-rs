@@ -15,7 +15,7 @@ use std::ops::Range;
 
 use blob_table::ReadAt;
 
-use crate::bounds::{self, BoundsBuilder, NodeBounds};
+use crate::bounds::{self, BoundsBuilder, NodeBounds, TileStats};
 use crate::compress;
 use crate::format::{
     BOUNDS_BLOB, DEFAULT_ZSTD_LEVEL, FIRST_TILE_BLOB, FLAG_COMPRESSION_QTQ, FLAG_COMPRESSION_ZSTD,
@@ -152,6 +152,89 @@ pub struct TileReader<R> {
     verify: bool,
 }
 
+/// Encodes tiles independently of any table, through `&self`.
+///
+/// Obtain one from [`TileWriter::encoder`] and share
+/// it between threads; feed the results to
+/// [`TileWriter::add_encoded_tile_at`] in any order.
+///
+/// An encoder owns a Zstd context that it reuses for every tile, so create one
+/// per worker thread, keep it for that thread's tiles, and drop it when done
+/// to free the context.
+pub struct TileEncoder {
+    options: TileOptions,
+    zstd: Option<zstd::bulk::Compressor<'static>>,
+}
+
+impl std::fmt::Debug for TileEncoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TileEncoder")
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TileEncoder {
+    /// Encode one full tile of `stored_side * stored_side` heights (NaN =
+    /// hole).
+    fn encode(&mut self, data: &[f32]) -> Result<EncodedTile> {
+        let stored_side = self.options.stored_side;
+        let expected = (stored_side as usize) * (stored_side as usize);
+        if data.len() != expected {
+            return Err(Error::BadDataLength {
+                expected,
+                got: data.len(),
+            });
+        }
+
+        let (record, min, max) =
+            encode_tile_floats(data, &self.options, stored_side, self.zstd.as_mut())?;
+        Ok(EncodedTile {
+            record,
+            min,
+            max,
+            stats: TileStats::compute(data, stored_side as usize, self.options.border),
+            stored_side,
+            border: self.options.border,
+        })
+    }
+
+    /// [`TileEncoder::encode`] for `stored_side * stored_side * 4` bytes of
+    /// little-endian f32.
+    pub fn encode_bytes(&mut self, data: &[u8]) -> Result<EncodedTile> {
+        self.encode(&heightmap::from_le_bytes(data)?)
+    }
+
+    /// [`TileEncoder::encode`] for `stored_side * stored_side * 4` bytes of
+    /// little-endian f32.
+    pub fn encode_f32(&mut self, data: &[f32]) -> Result<EncodedTile> {
+        self.encode(data)
+    }
+}
+
+/// A tile encoded by a [`TileEncoder`], ready for
+/// [`TileWriter::add_encoded_tile_at`].
+#[derive(Debug, Clone)]
+pub struct EncodedTile {
+    record: Vec<u8>,
+    min: f32,
+    max: f32,
+    stats: TileStats,
+    stored_side: u32,
+    border: u8,
+}
+
+impl EncodedTile {
+    /// Size of the encoded tile record in bytes.
+    pub fn len(&self) -> usize {
+        self.record.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.record.is_empty()
+    }
+}
+
 /// Streaming tiled writer.
 ///
 /// The table's levels form a CDLOD-style quadtree: every level stores tiles
@@ -233,32 +316,46 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         &self.metadata
     }
 
-    /// Encode and store one full tile at `(lod, tile_x, tile_y)`, in any order.
-    /// `data` is `stored_side * stored_side * 4` bytes of little-endian f32;
-    /// edge tiles must be padded with NaN holes by the caller.
-    pub fn add_tile_at(&mut self, lod: u8, tile_x: u32, tile_y: u32, data: &[u8]) -> Result<()> {
-        self.add_tile_f32_at(lod, tile_x, tile_y, &heightmap::from_le_bytes(data)?)
+    /// A new [`TileEncoder`] with this writer's options and its own Zstd
+    /// context. Create one per encoding thread and hand its tiles to
+    /// [`TileWriter::add_tile_at`].
+    pub fn encoder(&self) -> Result<TileEncoder> {
+        let zstd = match self.options.file_compress.zstd_level() {
+            Some(level) => Some(compress::new_zstd_compressor(level)?),
+            None => None,
+        };
+        Ok(TileEncoder {
+            options: self.options.clone(),
+            zstd,
+        })
     }
 
-    /// [`TileWriter::add_tile_at`] for f32 samples: `data` holds
-    /// `stored_side * stored_side` heights (NaN = hole).
-    pub fn add_tile_f32_at(
+    /// Store a tile already encoded by this writer's [`TileEncoder`] (see
+    /// [`TileWriter::encoder`]) at `(lod, tile_x, tile_y)`.
+    /// It is suitable as the serial stage of a parallel pipeline.
+    pub fn add_tile_at(
         &mut self,
         lod: u8,
         tile_x: u32,
         tile_y: u32,
-        data: &[f32],
+        tile: EncodedTile,
     ) -> Result<()> {
         let blob = self.get_writable_blob(lod, tile_x, tile_y)?;
+        if tile.stored_side != self.options.stored_side || tile.border != self.options.border {
+            return Err(Error::InvalidArgument(
+                "encoded tile was produced with different tile options".into(),
+            ));
+        }
 
-        let (record, min, max) = self.encode_tile_f32(data)?;
-        self.writer.add_blob_at(blob, &record).map_err(table_err)?;
-        self.bounds.record(lod, tile_x, tile_y, data);
+        self.writer
+            .add_blob_at(blob, &tile.record)
+            .map_err(table_err)?;
+        self.bounds.record(lod, tile_x, tile_y, &tile.stats);
         // The global height range describes the level-0 map; coarser levels
         // are filtered from it and lie within its extremes.
         if lod == 0 {
-            self.height_min = self.height_min.min(min);
-            self.height_max = self.height_max.max(max);
+            self.height_min = self.height_min.min(tile.min);
+            self.height_max = self.height_max.max(tile.max);
         }
 
         Ok(())
@@ -299,20 +396,6 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
                     "tile ({tile_x}, {tile_y}) of LOD level {lod} is not part of this table"
                 ))
             })
-    }
-
-    /// Validate a tile payload and encode it into one tile record.
-    fn encode_tile_f32(&self, data: &[f32]) -> Result<(Vec<u8>, f32, f32)> {
-        let stored_side = self.options.stored_side;
-        let expected = (stored_side as usize) * (stored_side as usize);
-        if data.len() != expected {
-            return Err(Error::BadDataLength {
-                expected,
-                got: data.len(),
-            });
-        }
-
-        encode_tile_floats(data, &self.options, stored_side)
     }
 
     /// Write the node bounds, finalize the table index and return the sink.
@@ -517,6 +600,7 @@ fn encode_tile_floats(
     floats: &[f32],
     options: &TileOptions,
     tile: u32,
+    zstd: Option<&mut zstd::bulk::Compressor<'static>>,
 ) -> Result<(Vec<u8>, f32, f32)> {
     let encoded = heightmap::encode_body(floats, tile, options.accuracy, options.compress_qtq)?;
     let mut flags = encoded.flags;
@@ -525,8 +609,8 @@ fn encode_tile_floats(
     // Tiles are at most MAX_TILE_SIZE^2 * 4 = 64 MiB, so this always fits.
     let data_size_before = u32::try_from(body.len())
         .map_err(|_| Error::Unsupported("tile body larger than u32".into()))?;
-    if let Some(level) = options.file_compress.zstd_level() {
-        body = compress::compress(&body, FileCompress::Zstd(level))?;
+    if let Some(compressor) = zstd {
+        body = compressor.compress(&body)?;
         flags |= FLAG_COMPRESSION_ZSTD;
     }
 
@@ -726,6 +810,30 @@ mod tests {
     use crate::lod::{TileGeometry, downsample, extract_tile};
     use crate::metadata::{read_metadata, write_metadata};
 
+    /// Encode little-endian f32 `data` and add it as a tile.
+    fn add_bytes<W: std::io::Write + Seek>(
+        writer: &mut TileWriter<W>,
+        lod: u8,
+        tile_x: u32,
+        tile_y: u32,
+        data: &[u8],
+    ) -> Result<()> {
+        let tile = writer.encoder()?.encode_bytes(data)?;
+        writer.add_tile_at(lod, tile_x, tile_y, tile)
+    }
+
+    /// Encode f32 `data` and add it as a tile.
+    fn add_f32<W: std::io::Write + Seek>(
+        writer: &mut TileWriter<W>,
+        lod: u8,
+        tile_x: u32,
+        tile_y: u32,
+        data: &[f32],
+    ) -> Result<()> {
+        let tile = writer.encoder()?.encode_f32(data)?;
+        writer.add_tile_at(lod, tile_x, tile_y, tile)
+    }
+
     fn make_grid(width: u32, height: u32) -> Vec<u8> {
         let mut out = Vec::new();
         for y in 0..height {
@@ -749,6 +857,53 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn parallel_encoding_matches_serial_writer() {
+        let opts = TileOptions {
+            stored_side: 16,
+            border: 2,
+            lod_count: Some(1),
+            ..TileOptions::default()
+        };
+        let (w, h) = (60, 44);
+        let grid = holey_grid(w, h);
+
+        let tiles: Vec<(u32, u32, Vec<f32>)> = {
+            let probe = TileWriter::new(Cursor::new(Vec::new()), w, h, opts.clone()).unwrap();
+            let m = *probe.metadata();
+            (0..m.count_y)
+                .flat_map(|ty| (0..m.count_x).map(move |tx| (tx, ty)))
+                .map(|(tx, ty)| {
+                    let bytes = extract_tile(&grid, w, h, tx, ty, 16, 2).unwrap();
+                    (tx, ty, heightmap::from_le_bytes(&bytes).unwrap())
+                })
+                .collect()
+        };
+
+        let mut serial = TileWriter::new(Cursor::new(Vec::new()), w, h, opts.clone()).unwrap();
+        for (tx, ty, data) in &tiles {
+            add_f32(&mut serial, 0, *tx, *ty, data).unwrap();
+        }
+        let serial = serial.finish().unwrap().into_inner();
+
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), w, h, opts).unwrap();
+        // One encoder per worker thread, each owning its Zstd context.
+        let encoded: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = tiles
+                .iter()
+                .map(|(tx, ty, data)| {
+                    let mut encoder = writer.encoder().unwrap();
+                    s.spawn(move || (*tx, *ty, encoder.encode_f32(data).unwrap()))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (tx, ty, tile) in encoded {
+            writer.add_tile_at(0, tx, ty, tile).unwrap();
+        }
+        assert_eq!(writer.finish().unwrap().into_inner(), serial);
     }
 
     fn local_float(tile: &DecodedTile, lx: u32, ly: u32) -> f32 {
@@ -790,7 +945,7 @@ mod tests {
                     let tile = geom
                         .resample_tile(data, width, height, tx, ty, level.lod)
                         .unwrap();
-                    writer.add_tile_at(level.lod, tx, ty, &tile).unwrap();
+                    add_bytes(&mut writer, level.lod, tx, ty, &tile).unwrap();
                 }
             }
         }
@@ -1267,7 +1422,7 @@ mod tests {
             for ty in 0..level.count_y {
                 for tx in 0..level.count_x {
                     order.push((level.lod, tx, ty));
-                    writer.add_tile_at(level.lod, tx, ty, &tile).unwrap();
+                    add_bytes(&mut writer, level.lod, tx, ty, &tile).unwrap();
                 }
             }
         }
@@ -1283,14 +1438,14 @@ mod tests {
             ]
         );
         assert!(matches!(
-            writer.add_tile_at(0, 0, 0, &tile),
+            add_bytes(&mut writer, 0, 0, 0, &tile),
             Err(Error::WriterState(_))
         ));
         assert!(writer.finish().is_ok());
 
         let mut short = TileWriter::new(Cursor::new(Vec::new()), 64, 64, opts).unwrap();
         for &(lod, tx, ty) in &order[..13] {
-            short.add_tile_at(lod, tx, ty, &tile).unwrap();
+            add_bytes(&mut short, lod, tx, ty, &tile).unwrap();
         }
         assert!(matches!(short.finish(), Err(Error::WriterState(_))));
     }
@@ -1305,7 +1460,7 @@ mod tests {
         for idx in (0..9u32).rev() {
             let (tx, ty) = (idx % 3, idx / 3);
             let value = idx as f32 + 1.0;
-            writer.add_tile_f32_at(0, tx, ty, &[value; 256]).unwrap();
+            add_f32(&mut writer, 0, tx, ty, &[value; 256]).unwrap();
             expected[idx as usize] = value;
         }
 
@@ -1340,7 +1495,7 @@ mod tests {
             for ty in (0..level.count_y).rev() {
                 for tx in (0..level.count_x).rev() {
                     let tile = geom.resample_tile(&data, w, h, tx, ty, level.lod).unwrap();
-                    writer.add_tile_at(level.lod, tx, ty, &tile).unwrap();
+                    add_bytes(&mut writer, level.lod, tx, ty, &tile).unwrap();
                 }
             }
         }
@@ -1354,16 +1509,16 @@ mod tests {
         let mut writer = TileWriter::new(Cursor::new(Vec::new()), 28, 28, opts_l0(16)).unwrap();
         let tile = vec![0u8; 16 * 16 * 4];
 
-        writer.add_tile_at(0, 1, 0, &tile).unwrap();
+        add_bytes(&mut writer, 0, 1, 0, &tile).unwrap();
         assert!(matches!(
-            writer.add_tile_at(0, 1, 0, &tile),
+            add_bytes(&mut writer, 0, 1, 0, &tile),
             Err(Error::WriterState(_))
         ));
 
         // The writer remains usable after a rejected duplicate.
-        writer.add_tile_at(0, 0, 0, &tile).unwrap();
-        writer.add_tile_at(0, 0, 1, &tile).unwrap();
-        writer.add_tile_at(0, 1, 1, &tile).unwrap();
+        add_bytes(&mut writer, 0, 0, 0, &tile).unwrap();
+        add_bytes(&mut writer, 0, 0, 1, &tile).unwrap();
+        add_bytes(&mut writer, 0, 1, 1, &tile).unwrap();
         assert!(writer.finish().is_ok());
     }
 
@@ -1373,11 +1528,11 @@ mod tests {
         let tile = vec![0u8; 16 * 16 * 4];
 
         assert!(matches!(
-            writer.add_tile_at(0, 2, 0, &tile),
+            add_bytes(&mut writer, 0, 2, 0, &tile),
             Err(Error::InvalidArgument(_))
         ));
         assert!(matches!(
-            writer.add_tile_at(1, 0, 0, &tile),
+            add_bytes(&mut writer, 1, 0, 0, &tile),
             Err(Error::InvalidArgument(_))
         ));
     }
@@ -1391,19 +1546,19 @@ mod tests {
         let mut writer = TileWriter::new(Cursor::new(Vec::new()), 28, 28, opts).unwrap();
 
         assert!(matches!(
-            writer.add_tile_at(0, 0, 0, &[0u8; 4]),
+            add_bytes(&mut writer, 0, 0, 0, &[0u8; 4]),
             Err(Error::BadDataLength { .. })
         ));
         assert!(matches!(
-            writer.add_tile_f32_at(0, 0, 0, &[0.0; 10]),
+            add_f32(&mut writer, 0, 0, 0, &[0.0; 10]),
             Err(Error::BadDataLength { .. })
         ));
         // Coarser levels use the same stored side, not a halved one.
         assert!(matches!(
-            writer.add_tile_f32_at(1, 0, 0, &[0.0; 64]),
+            add_f32(&mut writer, 1, 0, 0, &[0.0; 64]),
             Err(Error::BadDataLength { .. })
         ));
-        writer.add_tile_f32_at(1, 0, 0, &[0.0; 256]).unwrap();
+        add_f32(&mut writer, 1, 0, 0, &[0.0; 256]).unwrap();
     }
 
     #[test]
@@ -1781,9 +1936,9 @@ mod tests {
     #[test]
     fn writer_state_and_argument_errors_are_typed() {
         let mut writer = TileWriter::new(Cursor::new(Vec::new()), 14, 14, opts_l0(16)).unwrap();
-        writer.add_tile_f32_at(0, 0, 0, &[0.0; 256]).unwrap();
+        add_f32(&mut writer, 0, 0, 0, &[0.0; 256]).unwrap();
         assert!(matches!(
-            writer.add_tile_f32_at(0, 0, 0, &[0.0; 256]),
+            add_f32(&mut writer, 0, 0, 0, &[0.0; 256]),
             Err(Error::WriterState(_))
         ));
         let bad = TileOptions {
@@ -1821,7 +1976,7 @@ mod tests {
         let mut tile_data = vec![0u8; 16 * 16 * 4];
         tile_data[0..4].copy_from_slice(&f32::INFINITY.to_le_bytes());
         let mut writer = TileWriter::new(Cursor::new(Vec::new()), 14, 14, opts_l0(16)).unwrap();
-        assert!(writer.add_tile_at(0, 0, 0, &tile_data).is_err());
+        assert!(add_bytes(&mut writer, 0, 0, 0, &tile_data).is_err());
     }
 
     #[test]
@@ -1841,7 +1996,7 @@ mod tests {
             for ty in 0..level.count_y {
                 for tx in 0..level.count_x {
                     let tile = extract_tile(&grid, gw, gh, tx, ty, 16, 2).unwrap();
-                    writer.add_tile_at(level.lod, tx, ty, &tile).unwrap();
+                    add_bytes(&mut writer, level.lod, tx, ty, &tile).unwrap();
                 }
             }
         }
@@ -1892,7 +2047,7 @@ mod tests {
                 ..opts_l0(16)
             };
             let mut writer = TileWriter::new(Cursor::new(Vec::new()), 14, 14, opts).unwrap();
-            writer.add_tile_f32_at(0, 0, 0, &[value; 256]).unwrap();
+            add_f32(&mut writer, 0, 0, 0, &[value; 256]).unwrap();
             let table = writer.finish().unwrap().into_inner();
             let reader = TileReader::open(Cursor::new(table), true).unwrap();
             let (lo, hi) = reader.bounds().get(0, 0, 0).unwrap();
@@ -1915,10 +2070,10 @@ mod tests {
         // 28x28 with 16/2 tiles -> 2x2 level-0 tiles.
         let mut writer = TileWriter::new(Cursor::new(Vec::new()), 28, 28, opts_l0(16)).unwrap();
         let tile = vec![0u8; 16 * 16 * 4];
-        writer.add_tile_at(0, 0, 0, &tile).unwrap();
+        add_bytes(&mut writer, 0, 0, 0, &tile).unwrap();
         writer.add_null_tile_at(0, 1, 0).unwrap();
-        writer.add_tile_at(0, 0, 1, &tile).unwrap();
-        writer.add_tile_at(0, 1, 1, &tile).unwrap();
+        add_bytes(&mut writer, 0, 0, 1, &tile).unwrap();
+        add_bytes(&mut writer, 0, 1, 1, &tile).unwrap();
         let table = writer.finish().unwrap().into_inner();
         let blobs = table_blobs(&table);
 
@@ -1995,9 +2150,9 @@ mod tests {
         ));
         // The writer remains usable after rejected calls.
         let tile = vec![0u8; 16 * 16 * 4];
-        writer.add_tile_at(0, 1, 0, &tile).unwrap();
-        writer.add_tile_at(0, 0, 1, &tile).unwrap();
-        writer.add_tile_at(0, 1, 1, &tile).unwrap();
+        add_bytes(&mut writer, 0, 1, 0, &tile).unwrap();
+        add_bytes(&mut writer, 0, 0, 1, &tile).unwrap();
+        add_bytes(&mut writer, 0, 1, 1, &tile).unwrap();
         assert!(writer.finish().is_ok());
     }
 }

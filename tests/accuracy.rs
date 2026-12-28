@@ -231,7 +231,8 @@ fn tiles_honor_accuracy() {
                     }
                 })
                 .collect();
-            writer.add_tile_f32_at(0, tx, ty, &tile).unwrap();
+            let encoded = writer.encoder().unwrap().encode_f32(&tile).unwrap();
+            writer.add_tile_at(0, tx, ty, encoded).unwrap();
             expected.push(((tx, ty), tile));
         }
     }
