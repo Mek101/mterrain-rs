@@ -20,7 +20,8 @@ use crate::compress;
 use crate::format::{
     BOUNDS_BLOB, DEFAULT_ZSTD_LEVEL, FIRST_TILE_BLOB, FLAG_COMPRESSION_QTQ, FLAG_COMPRESSION_ZSTD,
     FLAG_FLATTEN_OLS, FLATTEN_SECTION_HEADER_SIZE, FLATTEN_SECTION_WIDTH, FileCompress,
-    MAX_TILE_SIZE, METADATA_SIZE, MIN_BLOCK_SIZE, MIN_TILE_SIZE, QTQ_HEADER_SIZE, TILE_HEADER_SIZE,
+    MAX_TILE_SIZE, METADATA_BLOB, METADATA_SIZE, MIN_BLOCK_SIZE, MIN_TILE_SIZE, QTQ_HEADER_SIZE,
+    TILE_HEADER_SIZE,
 };
 use crate::heightmap;
 use crate::metadata::{self, LevelInfo, Metadata};
@@ -417,7 +418,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         self.metadata.max_height = max;
 
         self.writer
-            .add_blob_at(0, &metadata::write_metadata(&self.metadata)?)
+            .add_blob_at(METADATA_BLOB, &metadata::write_metadata(&self.metadata)?)
             .map_err(table_err)?;
         self.writer
             .add_blob_at(BOUNDS_BLOB, &self.bounds.finish())
@@ -700,7 +701,7 @@ impl<R: Read + Seek> TileReader<R> {
             )));
         }
 
-        let metadata_bytes = reader.read_blob(0, true).map_err(table_err)?;
+        let metadata_bytes = reader.read_blob(METADATA_BLOB, true).map_err(table_err)?;
         let metadata = metadata::read_metadata(&metadata_bytes)?;
         let expected = FIRST_TILE_BLOB + metadata.all_tile_count();
         if reader.len() != expected {

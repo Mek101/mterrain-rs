@@ -161,6 +161,8 @@ pub const METADATA_VERSION: u8 = 5;
 pub const MAX_LOD: u8 = 15;
 /// Fixed size in bytes of the tiled metadata blob (blob 0).
 pub const METADATA_SIZE: usize = 56;
+/// Blob index of the tiled metadata blob.
+pub const METADATA_BLOB: usize = 0;
 /// Blob index of the node-bounds blob.
 pub const BOUNDS_BLOB: usize = 1;
 /// Blob index of the first tile record (level 0, tile `(0, 0)`).
