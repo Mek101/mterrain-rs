@@ -68,6 +68,7 @@ impl Header {
         if !self.width.is_power_of_two() {
             return Err(Error::BadWidth(self.width));
         }
+
         if self.is_heightmap() {
             let unknown = self.flags & !KNOWN_HEIGHTMAP_FLAGS;
             if unknown != 0 {
@@ -97,6 +98,7 @@ impl Header {
                 return Err(Error::BadFlags("QOI and PNG are mutually exclusive".into()));
             }
         }
+
         Ok(())
     }
 

@@ -116,7 +116,10 @@ fn qtq_error_is_within_accuracy_and_unbiased() {
                         file_compress: FileCompress::None,
                     };
                     let encoded = encode_heightmap_f32(&data, &options).unwrap();
-                    let decoded = decode(&encoded).unwrap().to_f32_vec().unwrap();
+                    let decoded = decode(&encoded, &mterrain_rs::DecodeOptions::default())
+                        .unwrap()
+                        .to_f32_vec()
+                        .unwrap();
                     let ctx =
                         format!("width {width} acc {accuracy} amplitude {amplitude} holes {holes}");
                     let stats = check(&data, &decoded, accuracy, &ctx);
@@ -148,10 +151,13 @@ fn zero_accuracy_is_lossless() {
         accuracy: 0.0,
         ..Default::default()
     };
-    let decoded = decode(&encode_heightmap_f32(&data, &options).unwrap())
-        .unwrap()
-        .to_f32_vec()
-        .unwrap();
+    let decoded = decode(
+        &encode_heightmap_f32(&data, &options).unwrap(),
+        &mterrain_rs::DecodeOptions::default(),
+    )
+    .unwrap()
+    .to_f32_vec()
+    .unwrap();
     // FLATTEN subtracts and re-adds a plane in f32, so allow rounding only.
     check(&data, &decoded, 0.0, "lossless");
 }
@@ -168,7 +174,10 @@ fn tiny_accuracy_on_near_flat_data_decodes() {
             ..Default::default()
         };
         let encoded = encode_heightmap_f32(&data, &options).unwrap();
-        let decoded = decode(&encoded).unwrap().to_f32_vec().unwrap();
+        let decoded = decode(&encoded, &mterrain_rs::DecodeOptions::default())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
         check(&data, &decoded, accuracy, &format!("acc {accuracy}"));
     }
 }
@@ -181,10 +190,13 @@ fn collapsed_root_within_accuracy() {
     data[100] = 7.000_005;
     data[200] = f32::NAN;
     let options = EncodeOptions::default();
-    let decoded = decode(&encode_heightmap_f32(&data, &options).unwrap())
-        .unwrap()
-        .to_f32_vec()
-        .unwrap();
+    let decoded = decode(
+        &encode_heightmap_f32(&data, &options).unwrap(),
+        &mterrain_rs::DecodeOptions::default(),
+    )
+    .unwrap()
+    .to_f32_vec()
+    .unwrap();
     check(&data, &decoded, options.accuracy, "collapsed");
 }
 
@@ -194,7 +206,10 @@ fn small_heightmaps_with_large_range_encode() {
         let data: Vec<f32> = (0..width * width).map(|i| i as f32 * 7.0).collect();
         let options = EncodeOptions::default();
         let encoded = encode_heightmap_f32(&data, &options).unwrap();
-        let decoded = decode(&encoded).unwrap().to_f32_vec().unwrap();
+        let decoded = decode(&encoded, &mterrain_rs::DecodeOptions::default())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
         check(&data, &decoded, options.accuracy, &format!("width {width}"));
     }
 }
@@ -263,7 +278,7 @@ fn golden_payloads_decode_bit_exactly() {
     for name in ["qtq_flatten_holes_16", "qtq_small_range_32", "qtq_flat_8"] {
         let payload = std::fs::read(format!("{dir}/{name}.mres")).unwrap();
         let expected = std::fs::read(format!("{dir}/{name}.f32")).unwrap();
-        let decoded = decode(&payload).unwrap();
+        let decoded = decode(&payload, &mterrain_rs::DecodeOptions::default()).unwrap();
         assert_eq!(decoded.pixels, expected, "{name}");
     }
 }

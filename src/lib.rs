@@ -29,7 +29,7 @@ mod qtq;
 mod tiles;
 
 pub use bounds::{NodeBounds, decode_bounds};
-pub use decode::{DecodedImage, decode};
+pub use decode::{DEFAULT_MAX_OUTPUT_BYTES, DecodeOptions, DecodedImage, decode};
 pub use encode::{EncodeOptions, encode, encode_heightmap, encode_heightmap_f32};
 pub use format::{
     Compress, DEFAULT_ZSTD_LEVEL, FileCompress, Format, MAX_LOD, MAX_TILE_SIZE, MIN_TILE_SIZE,
@@ -59,6 +59,9 @@ pub enum Error {
     BadWidth(u32),
     #[error("invalid dimensions: {width}x{height}")]
     BadDimensions { width: u32, height: u32 },
+    /// Decoding would exceed [`DecodeOptions::max_output_bytes`].
+    #[error("decoded size {needed} bytes exceeds the {limit}-byte limit")]
+    OutputTooLarge { needed: usize, limit: usize },
     #[error("invalid data length: expected {expected} bytes, got {got}")]
     BadDataLength { expected: usize, got: usize },
     #[error("invalid flag combination: {0}")]

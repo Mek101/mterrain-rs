@@ -19,6 +19,9 @@ use crate::{Error, Result};
 /// `devision_log2 = 0`, which the format reserves as invalid).
 const MIN_FLATTEN_WIDTH: u32 = FLATTEN_SECTION_WIDTH * 2;
 
+/// Smallest width QTQ can encode.
+const MIN_QTQ_WIDTH: u32 = 2;
+
 /// An encoded heightmap body and the values for its surrounding header.
 pub(crate) struct EncodedBody {
     /// `FLAG_COMPRESSION_QTQ` and/or `FLAG_FLATTEN_OLS`.
@@ -74,21 +77,37 @@ pub(crate) fn encode_body(
 
     let mut flags = 0u16;
     let mut body = Vec::new();
-    if compress_qtq {
-        // NaN (all holes) fails the comparison and skips FLATTEN.
-        let working: Cow<[f32]> =
-            if width >= MIN_FLATTEN_WIDTH && max - min > FLATTEN_MIN_HEIGHT_DIFF {
-                let mut working = floats.to_vec();
-                let devision = flatten::devision_for_width(width)?;
-                body = flatten::flatten_ols(&mut working, width, devision)?;
-                flags |= FLAG_FLATTEN_OLS;
-                Cow::Owned(working)
-            } else {
-                Cow::Borrowed(floats)
-            };
+    // QTQ needs at least 2x2 samples; a 1x1 map is stored raw.
+    if compress_qtq && width >= MIN_QTQ_WIDTH {
+        let mut working: Cow<[f32]> = Cow::Borrowed(floats);
+        let mut qtq_accuracy = accuracy;
+
+        // NaN (all holes) fails the comparison and skips FLATTEN. Lossless
+        // mode skips it too: rounding the residuals to f32 is not exact.
+        if accuracy > 0.0 && width >= MIN_FLATTEN_WIDTH && max - min > FLATTEN_MIN_HEIGHT_DIFF {
+            let mut flat = floats.to_vec();
+            let devision = flatten::devision_for_width(width)?;
+            let (header, rounding_error) = flatten::flatten_ols(&mut flat, width, devision)?;
+
+            // Residual rounding eats into the accuracy budget; if it uses
+            // it all up, FLATTEN cannot honour the requested accuracy.
+            let budget = f64::from(accuracy) - rounding_error;
+            if budget > 0.0 {
+                let mut a = budget as f32;
+                if f64::from(a) > budget {
+                    a = f32::from_bits(a.to_bits() - 1);
+                }
+                if a > 0.0 {
+                    qtq_accuracy = a;
+                    body = header;
+                    flags |= FLAG_FLATTEN_OLS;
+                    working = Cow::Owned(flat);
+                }
+            }
+        }
 
         flags |= FLAG_COMPRESSION_QTQ;
-        body.extend_from_slice(&qtq::compress_qtq(&working, width, accuracy)?);
+        body.extend_from_slice(&qtq::compress_qtq(&working, width, qtq_accuracy)?);
     } else {
         body.reserve_exact(floats.len() * 4);
         for v in floats {

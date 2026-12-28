@@ -30,13 +30,50 @@ impl DecodedImage {
     }
 }
 
-/// Decode an MResource payload.
-pub fn decode(payload: &[u8]) -> Result<DecodedImage> {
+/// Default [`DecodeOptions::max_output_bytes`]: 256 MiB
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1 << 28;
+
+/// Limits applied by [`decode`].
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeOptions {
+    /// Largest decoded pixel buffer (`width * width * bytes per pixel`) the
+    /// decoder will allocate, and also the largest declared body size it will
+    /// inflate. A tiny QTQ payload can declare a 32768 x 32768 heightmap (4
+    /// GiB), so raise this only for trusted large assets.
+    pub max_output_bytes: usize,
+}
+
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        Self {
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+}
+
+/// Decode an MResource payload, failing with [`Error::OutputTooLarge`]
+/// before allocating anything beyond `options.max_output_bytes`.
+pub fn decode(payload: &[u8], options: &DecodeOptions) -> Result<DecodedImage> {
     let header = Header::parse(payload)?;
     header.validate()?;
+
+    let pixel_size = header.format.pixel_size();
+    // Checked: on 32-bit targets this overflows at width 32768 (RGBA).
+    let expected_size = (header.width as usize)
+        .checked_mul(header.width as usize)
+        .and_then(|n| n.checked_mul(pixel_size))
+        .ok_or(Error::BadWidth(header.width))?;
+    let declared = header.data_size_before_file_compress as usize;
+    let max = options.max_output_bytes;
+    if expected_size > max || declared > max {
+        return Err(Error::OutputTooLarge {
+            needed: expected_size.max(declared),
+            limit: max,
+        });
+    }
+
     let body = &payload[header.header_size()..];
     let file_compress = FileCompress::from_flags(header.flags);
-    let declared = header.data_size_before_file_compress as usize;
     let data = compress::decompress_limited(body, file_compress, declared)?;
     if data.len() != declared {
         return Err(Error::BadDataLength {
@@ -44,9 +81,6 @@ pub fn decode(payload: &[u8]) -> Result<DecodedImage> {
             got: data.len(),
         });
     }
-
-    let pixel_size = header.format.pixel_size();
-    let expected_size = (header.width * header.width) as usize * pixel_size;
 
     let pixels = if header.is_heightmap() {
         decode_heightmap(&header, &data)?

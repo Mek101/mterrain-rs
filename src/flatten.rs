@@ -78,7 +78,12 @@ struct Region {
 /// Subtract a least-squares plane from each 8x8 section. Returns the FLATTEN
 /// payload: 1 byte `devision_log2` followed by `devision^2` 4-byte section
 /// headers (two half-float coefficients each).
-pub fn flatten_ols(data: &mut [f32], width: u32, devision: u16) -> Result<Vec<u8>> {
+///
+/// Also returns the largest error introduced by rounding the residuals
+/// (`sample - plane`) to `f32`. A caller that needs a bounded reconstruction
+/// error must budget for it. Sections whose plane does not fit in half
+/// floats are stored with zero coefficients (left unflattened).
+pub fn flatten_ols(data: &mut [f32], width: u32, devision: u16) -> Result<(Vec<u8>, f64)> {
     if devision == 0 || (devision & (devision - 1)) != 0 {
         return Err(Error::BadFlatten(format!(
             "devision {devision} is not a power of two"
@@ -110,6 +115,7 @@ pub fn flatten_ols(data: &mut [f32], width: u32, devision: u16) -> Result<Vec<u8
     }
     out.push(devision_log2);
 
+    let mut max_rounding_error = 0.0f64;
     for dy in 0..devision as u32 {
         for dx in 0..devision as u32 {
             let region = Region {
@@ -118,14 +124,17 @@ pub fn flatten_ols(data: &mut [f32], width: u32, devision: u16) -> Result<Vec<u8
                 top: dy * section_width,
                 bottom: (dy + 1) * section_width - 1,
             };
-            let header = flatten_section(data, region, width, &matrix_a_inv);
+            let (header, err) = flatten_section(data, region, width, &matrix_a_inv);
+            max_rounding_error = max_rounding_error.max(err);
             out.extend_from_slice(&header.to_le_bytes());
         }
     }
-    Ok(out)
+
+    Ok((out, max_rounding_error))
 }
 
-fn flatten_section(data: &mut [f32], region: Region, window_width: u32, inv: &Mat3) -> u32 {
+/// Returns the section header and the largest residual rounding error.
+fn flatten_section(data: &mut [f32], region: Region, window_width: u32, inv: &Mat3) -> (u32, f64) {
     // If any pixel is a hole, emit a NaN sentinel header and skip the section.
     // Note: the upstream C++ code has a bug here (uses an uninitialized
     // variable); we implement the intended behavior.
@@ -134,7 +143,7 @@ fn flatten_section(data: &mut [f32], region: Region, window_width: u32, inv: &Ma
             let idx = (gx + gy * window_width) as usize;
             if data[idx].is_nan() {
                 let nan_half = float_to_half(f32::NAN);
-                return (nan_half as u32) | ((nan_half as u32) << 16);
+                return ((nan_half as u32) | ((nan_half as u32) << 16), 0.0);
             }
         }
     }
@@ -159,16 +168,34 @@ fn flatten_section(data: &mut [f32], region: Region, window_width: u32, inv: &Ma
     // Convert back so encode/decode use the same values.
     let b1 = half_to_float(b1_half);
     let b2 = half_to_float(b2_half);
+    // A slope beyond half-float range becomes infinite and would destroy the
+    // samples; leave the section unflattened (zero plane).
+    if !b1.is_finite() || !b2.is_finite() {
+        return (0, 0.0);
+    }
 
+    let mut max_err = 0.0f64;
     for gy in region.top..=region.bottom {
         for gx in region.left..=region.right {
             let idx = (gx + gy * window_width) as usize;
             let x = (gx - region.left) as f32;
             let y = (gy - region.top) as f32;
-            data[idx] -= b1 * x + b2 * y;
+            let plane = b1 * x + b2 * y;
+            let original = data[idx];
+            let residual = original - plane;
+            // Exact residual vs the f32 residual QTQ will actually see.
+            let err = (f64::from(residual) - (f64::from(original) - f64::from(plane))).abs();
+            // `max` would drop a NaN (e.g. an infinite residual); keep it.
+            max_err = if err.is_nan() {
+                f64::INFINITY
+            } else {
+                max_err.max(err)
+            };
+            data[idx] = residual;
         }
     }
-    (b1_half as u32) | ((b2_half as u32) << 16)
+
+    ((b1_half as u32) | ((b2_half as u32) << 16), max_err)
 }
 
 /// Add back the least-squares plane to each section. `headers` is the FLATTEN
@@ -178,6 +205,7 @@ pub fn unflatten_ols(data: &mut [f32], width: u32, headers: &[u8]) -> Result<()>
     if headers.is_empty() {
         return Err(Error::BadFlatten("empty FLATTEN header".into()));
     }
+
     let expected_data = (width as usize)
         .checked_mul(width as usize)
         .ok_or_else(|| Error::BadFlatten("width squared overflow".into()))?;
@@ -187,12 +215,14 @@ pub fn unflatten_ols(data: &mut [f32], width: u32, headers: &[u8]) -> Result<()>
             data.len()
         )));
     }
+
     let devision_log2 = headers[0];
     if devision_log2 == 0 || devision_log2 > 15 {
         return Err(Error::BadFlatten(format!(
             "devision_log2 {devision_log2} out of range"
         )));
     }
+
     let devision = 1u32 << devision_log2;
     let expected_devision = devision_for_width(width)? as u32;
     if devision != expected_devision {
@@ -200,10 +230,12 @@ pub fn unflatten_ols(data: &mut [f32], width: u32, headers: &[u8]) -> Result<()>
             "devision {devision} does not match width {width} (expected {expected_devision})"
         )));
     }
+
     let section_width = width / devision;
     if section_width == 0 || section_width != FLATTEN_SECTION_WIDTH {
         return Err(Error::BadFlatten("invalid FLATTEN section width".into()));
     }
+
     let expected = 1 + (devision as usize) * (devision as usize) * FLATTEN_SECTION_HEADER_SIZE;
     if headers.len() < expected {
         return Err(Error::BadFlatten(format!(
@@ -211,6 +243,7 @@ pub fn unflatten_ols(data: &mut [f32], width: u32, headers: &[u8]) -> Result<()>
             headers.len()
         )));
     }
+
     let mut hi = 1;
     for dy in 0..devision {
         for dx in 0..devision {
@@ -226,6 +259,7 @@ pub fn unflatten_ols(data: &mut [f32], width: u32, headers: &[u8]) -> Result<()>
             unflatten_section(data, region, width, b1_half, b2_half);
         }
     }
+
     Ok(())
 }
 
@@ -241,6 +275,7 @@ fn unflatten_section(
     if b1.is_nan() || b2.is_nan() {
         return; // hole section
     }
+
     for gy in region.top..=region.bottom {
         for gx in region.left..=region.right {
             let idx = (gx + gy * window_width) as usize;
@@ -259,6 +294,7 @@ pub fn devision_for_width(width: u32) -> Result<u16> {
             "width {width} does not yield a power-of-two devision"
         )));
     }
+
     Ok(devision as u16)
 }
 
@@ -277,7 +313,7 @@ mod tests {
             }
         }
         let original = data.clone();
-        let headers = flatten_ols(&mut data, width, devision).unwrap();
+        let (headers, _) = flatten_ols(&mut data, width, devision).unwrap();
         // The plane model drops the b3 intercept, so each section retains its
         // constant offset after flattening. The round-trip must still restore
         // the original values.
@@ -293,7 +329,7 @@ mod tests {
         let devision = devision_for_width(width).unwrap();
         let mut data = vec![1.0f32; (width * width) as usize];
         data[0] = f32::NAN; // hole in first section
-        let headers = flatten_ols(&mut data, width, devision).unwrap();
+        let (headers, _) = flatten_ols(&mut data, width, devision).unwrap();
         // First section header should be NaN sentinel.
         let b1 = read_u16(&headers, 1);
         assert!(half_to_float(b1).is_nan());
@@ -302,5 +338,19 @@ mod tests {
         unflatten_ols(&mut data, width, &headers).unwrap();
         assert!(data[0].is_nan());
         assert_eq!(data[1], before[1]);
+    }
+
+    #[test]
+    fn flatten_skips_overflowing_slope() {
+        let width = 16u32;
+        let devision = devision_for_width(width).unwrap();
+        let mut data: Vec<f32> = (0..width * width)
+            .map(|i| 100_000.0 * (i % width) as f32)
+            .collect();
+        let original = data.clone();
+        let (headers, _) = flatten_ols(&mut data, width, devision).unwrap();
+        assert!(data.iter().all(|v| v.is_finite()));
+        unflatten_ols(&mut data, width, &headers).unwrap();
+        assert_eq!(data, original);
     }
 }

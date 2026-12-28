@@ -33,7 +33,9 @@ pub fn decode_qoi(data: &[u8], width: u32, format: Format) -> Result<Vec<u8>> {
             header.width, header.height
         )));
     }
-    let (header, pixels) = qoi::decode_to_vec(data).map_err(|e| Error::Image(e.to_string()))?;
+
+    // Likewise check the channel count first: RGBA inside an RGB header would
+    // allocate more than the caller's output budget allowed for.
     let channels = match header.channels {
         qoi::Channels::Rgb => 3,
         qoi::Channels::Rgba => 4,
@@ -43,6 +45,8 @@ pub fn decode_qoi(data: &[u8], width: u32, format: Format) -> Result<Vec<u8>> {
             "QOI channels {channels} do not match expected {expected_channels}"
         )));
     }
+
+    let (_, pixels) = qoi::decode_to_vec(data).map_err(|e| Error::Image(e.to_string()))?;
     let expected_size = (width as usize)
         .checked_mul(width as usize)
         .and_then(|n| n.checked_mul(channels as usize))
@@ -53,6 +57,7 @@ pub fn decode_qoi(data: &[u8], width: u32, format: Format) -> Result<Vec<u8>> {
             got: pixels.len(),
         });
     }
+
     Ok(pixels)
 }
 
@@ -63,12 +68,14 @@ pub fn encode_png(data: &[u8], width: u32, format: Format) -> Result<Vec<u8>> {
             "PNG does not support {format:?}"
         )));
     }
+
     let (color_type, bit_depth) = match format {
         Format::L8 => (png::ColorType::Grayscale, png::BitDepth::Eight),
         Format::Rgb8 => (png::ColorType::Rgb, png::BitDepth::Eight),
         Format::Rgba8 => (png::ColorType::Rgba, png::BitDepth::Eight),
         _ => unreachable!(),
     };
+
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, width, width);
@@ -81,6 +88,7 @@ pub fn encode_png(data: &[u8], width: u32, format: Format) -> Result<Vec<u8>> {
             .write_image_data(data)
             .map_err(|e| Error::Image(e.to_string()))?;
     }
+
     Ok(out)
 }
 
@@ -88,13 +96,14 @@ pub fn encode_png(data: &[u8], width: u32, format: Format) -> Result<Vec<u8>> {
 /// dimensions match the outer header.
 pub fn decode_png(data: &[u8], width: u32, format: Format) -> Result<Vec<u8>> {
     // Godot's Image::load_png_from_buffer returns data in the image's own
-    // format. We need to match the expected pixel layout.
+    // format.
     let expected_color = match format {
         Format::L8 => png::ColorType::Grayscale,
         Format::Rgb8 => png::ColorType::Rgb,
         Format::Rgba8 => png::ColorType::Rgba,
         _ => return Err(Error::Unsupported(format!("PNG decode for {format:?}"))),
     };
+
     let expected_size = (width as usize)
         .checked_mul(width as usize)
         .and_then(|n| n.checked_mul(format.pixel_size()))
@@ -137,6 +146,7 @@ pub fn decode_png(data: &[u8], width: u32, format: Format) -> Result<Vec<u8>> {
             got: bytes.len(),
         });
     }
+
     Ok(bytes.to_vec())
 }
 
