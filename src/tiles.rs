@@ -142,6 +142,145 @@ impl DecodedTile {
     }
 }
 
+/// How a tile's body is encoded, before the optional Zstd pass (see
+/// [`TileInspect::compressed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TileEncoding {
+    /// A null tile (no mesh): a zero-length record.
+    Null,
+    /// Raw f32 samples.
+    Raw,
+    /// QTQ quadtree quantization.
+    Qtq,
+    /// QTQ quadtree quantization after FLATTEN plane removal.
+    QtqFlatten,
+}
+
+/// What the table holds for one tile, read from its record header without
+/// decoding the body.
+#[derive(Debug, Clone, Copy)]
+pub struct TileInspect {
+    /// LOD level of this tile (0 = full resolution).
+    pub lod: u8,
+    pub tile_x: u32,
+    pub tile_y: u32,
+    /// Encoding of the body.
+    pub encoding: TileEncoding,
+    /// Whether the body is Zstd-compressed.
+    pub compressed: bool,
+    /// Size of the record in the table, clear header included.
+    pub stored_bytes: u64,
+    /// Declared body size once decompressed, still in its `encoding`, header
+    /// excluded.
+    pub uncompressed_bytes: u64,
+    /// Size of the decoded pixel buffer ([`DecodedTile::pixels`]).
+    pub expanded_bytes: u64,
+    /// Lowest height recorded in the tile header; `NaN` for a null or
+    /// all-holes tile.
+    pub min_height: f32,
+    /// Highest height recorded in the tile header (see `min_height`).
+    pub max_height: f32,
+}
+
+/// The clear header at the start of a non-null tile record.
+struct TileHeader {
+    flags: u16,
+    /// Body size before Zstd compression.
+    data_size_before: usize,
+    min_height: f32,
+    max_height: f32,
+}
+
+impl TileHeader {
+    /// Parse and validate the header at the start of `record`.
+    fn parse(record: &[u8], stored_side: u32) -> Result<Self> {
+        if record.len() < TILE_HEADER_SIZE {
+            return Err(Error::TooShort {
+                needed: TILE_HEADER_SIZE,
+                got: record.len(),
+            });
+        }
+
+        let flags = u16::from_le_bytes([record[0], record[1]]);
+        let data_size_before =
+            u32::from_le_bytes([record[2], record[3], record[4], record[5]]) as usize;
+        let min_height = f32::from_le_bytes([record[6], record[7], record[8], record[9]]);
+        let max_height = f32::from_le_bytes([record[10], record[11], record[12], record[13]]);
+        validate_tile_flags(flags)?;
+
+        let (min_body, max_body) = tile_body_bounds(stored_side, flags)?;
+        if data_size_before < min_body || data_size_before > max_body {
+            return Err(Error::BadDataLength {
+                expected: max_body,
+                got: data_size_before,
+            });
+        }
+
+        Ok(Self {
+            flags,
+            data_size_before,
+            min_height,
+            max_height,
+        })
+    }
+}
+
+/// Describe a record of `length` bytes from its first
+/// `min(length, TILE_HEADER_SIZE)` bytes.
+fn inspect_tile_from_prefix(
+    prefix: &[u8],
+    length: usize,
+    stored_side: u32,
+    lod: u8,
+    tile_x: u32,
+    tile_y: u32,
+) -> Result<TileInspect> {
+    if length == 0 {
+        return Ok(TileInspect {
+            lod,
+            tile_x,
+            tile_y,
+            encoding: TileEncoding::Null,
+            compressed: false,
+            stored_bytes: 0,
+            uncompressed_bytes: 0,
+            expanded_bytes: 0,
+            min_height: f32::NAN,
+            max_height: f32::NAN,
+        });
+    }
+
+    let header = TileHeader::parse(prefix, stored_side)?;
+    let compressed = header.flags & FLAG_COMPRESSION_ZSTD != 0;
+    let body_len = length - TILE_HEADER_SIZE;
+    if !compressed && body_len != header.data_size_before {
+        return Err(Error::BadDataLength {
+            expected: header.data_size_before,
+            got: body_len,
+        });
+    }
+    let encoding = if header.flags & FLAG_FLATTEN_OLS != 0 {
+        TileEncoding::QtqFlatten
+    } else if header.flags & FLAG_COMPRESSION_QTQ != 0 {
+        TileEncoding::Qtq
+    } else {
+        TileEncoding::Raw
+    };
+
+    Ok(TileInspect {
+        lod,
+        tile_x,
+        tile_y,
+        encoding,
+        compressed,
+        stored_bytes: length as u64,
+        uncompressed_bytes: header.data_size_before as u64,
+        expanded_bytes: u64::from(stored_side) * u64::from(stored_side) * 4,
+        min_height: header.min_height,
+        max_height: header.max_height,
+    })
+}
+
 /// A blob-table reader that fetches only the requested tile payloads.
 #[derive(Debug)]
 pub struct TileReader<R> {
@@ -466,27 +605,12 @@ pub fn decode_tile(
         });
     }
 
-    if record.len() < TILE_HEADER_SIZE {
-        return Err(Error::TooShort {
-            needed: TILE_HEADER_SIZE,
-            got: record.len(),
-        });
-    }
-
-    let flags = u16::from_le_bytes([record[0], record[1]]);
-    let data_size_before =
-        u32::from_le_bytes([record[2], record[3], record[4], record[5]]) as usize;
-    let min_height = f32::from_le_bytes([record[6], record[7], record[8], record[9]]);
-    let max_height = f32::from_le_bytes([record[10], record[11], record[12], record[13]]);
-    validate_tile_flags(flags)?;
-
-    let (min_body, max_body) = tile_body_bounds(width, flags)?;
-    if data_size_before < min_body || data_size_before > max_body {
-        return Err(Error::BadDataLength {
-            expected: max_body,
-            got: data_size_before,
-        });
-    }
+    let TileHeader {
+        flags,
+        data_size_before,
+        min_height,
+        max_height,
+    } = TileHeader::parse(record, width)?;
 
     let body = &record[TILE_HEADER_SIZE..];
     let body = if flags & FLAG_COMPRESSION_ZSTD != 0 {
@@ -541,14 +665,19 @@ fn locate_tile(
     tile_x: u32,
     tile_y: u32,
 ) -> Result<(LevelInfo, usize)> {
-    let level = metadata
-        .level(lod)
-        .ok_or_else(|| Error::InvalidArgument(format!("LOD level {lod} is not stored")))?;
+    let level = locate_level(metadata, lod)?;
     let index = metadata
         .blob_index(lod, tile_x, tile_y)
         .ok_or_else(|| Error::InvalidArgument("tile coordinates out of range".into()))?;
 
     Ok((level, index))
+}
+
+/// Resolve a level, rejecting one that is not stored.
+fn locate_level(metadata: &Metadata, lod: u8) -> Result<LevelInfo> {
+    metadata
+        .level(lod)
+        .ok_or_else(|| Error::InvalidArgument(format!("LOD level {lod} is not stored")))
 }
 
 fn validate_options(options: &TileOptions) -> Result<()> {
@@ -750,6 +879,40 @@ impl<R: Read + Seek> TileReader<R> {
         let record = read_blob_stream(blob, max_tile_record_size())?;
         decode_tile(&record, &self.metadata, lod, tile_x, tile_y)
     }
+
+    /// Describe tile `(tile_x, tile_y)` of level `lod`, reading only its
+    /// record header.
+    ///
+    /// The payload checksum is never verified here, whatever `verify` was set
+    /// to, since the payload is not read in full. A compressed body is not
+    /// inflated, so [`TileInspect::uncompressed_bytes`] is what the header declares.
+    pub fn inspect_tile(&mut self, lod: u8, tile_x: u32, tile_y: u32) -> Result<TileInspect> {
+        let (_, index) = locate_tile(&self.metadata, lod, tile_x, tile_y)?;
+        let length = self.reader.records()[index].length as usize;
+        let mut prefix = [0u8; TILE_HEADER_SIZE];
+        let prefix = &mut prefix[..length.min(TILE_HEADER_SIZE)];
+        if length > 0 {
+            self.reader
+                .open_blob(index, false)
+                .map_err(table_err)?
+                .read_exact(prefix)
+                .map_err(table_io_err)?;
+        }
+        let side = self.metadata.stored_side;
+        inspect_tile_from_prefix(prefix, length, side, lod, tile_x, tile_y)
+    }
+
+    /// [`TileReader::inspect_tile`] for every tile of level `lod`, row-major.
+    pub fn level_tiles(&mut self, lod: u8) -> Result<Vec<TileInspect>> {
+        let level = locate_level(&self.metadata, lod)?;
+        let mut tiles = Vec::with_capacity(level.tile_count());
+        for tile_y in 0..level.count_y {
+            for tile_x in 0..level.count_x {
+                tiles.push(self.inspect_tile(lod, tile_x, tile_y)?);
+            }
+        }
+        Ok(tiles)
+    }
 }
 
 impl<R: ReadAt> TileReader<R> {
@@ -763,6 +926,35 @@ impl<R: ReadAt> TileReader<R> {
 
         let record = read_blob_stream(blob, max_tile_record_size())?;
         decode_tile(&record, &self.metadata, lod, tile_x, tile_y)
+    }
+
+    /// Positional variant of `inspect_tile`, usable concurrently through `&self`.
+    pub fn inspect_tile_at(&self, lod: u8, tile_x: u32, tile_y: u32) -> Result<TileInspect> {
+        let (_, index) = locate_tile(&self.metadata, lod, tile_x, tile_y)?;
+        let length = self.reader.records()[index].length as usize;
+        let mut prefix = [0u8; TILE_HEADER_SIZE];
+        let prefix = &mut prefix[..length.min(TILE_HEADER_SIZE)];
+        if length > 0 {
+            self.reader
+                .open_blob_at(index, false)
+                .map_err(table_err)?
+                .read_exact(prefix)
+                .map_err(table_io_err)?;
+        }
+        let side = self.metadata.stored_side;
+        inspect_tile_from_prefix(prefix, length, side, lod, tile_x, tile_y)
+    }
+
+    /// Positional variant of `level_tiles`.
+    pub fn level_tiles_at(&self, lod: u8) -> Result<Vec<TileInspect>> {
+        let level = locate_level(&self.metadata, lod)?;
+        let mut tiles = Vec::with_capacity(level.tile_count());
+        for tile_y in 0..level.count_y {
+            for tile_x in 0..level.count_x {
+                tiles.push(self.inspect_tile_at(lod, tile_x, tile_y)?);
+            }
+        }
+        Ok(tiles)
     }
 }
 
@@ -2134,6 +2326,119 @@ mod tests {
                 ),
                 "length {len}"
             );
+        }
+    }
+
+    /// Every classification, against the raw blobs of the same table.
+    #[test]
+    fn inspect_tile_classifies_encodings() {
+        let curved: Vec<u8> = (0..14u32)
+            .flat_map(|y| (0..14u32).map(move |x| (x * x + y * y) as f32))
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let flat = vec![0u8; 14 * 14 * 4];
+        let cases = [
+            (&curved, false, TileEncoding::Raw),
+            (&flat, true, TileEncoding::Qtq),
+            (&curved, true, TileEncoding::QtqFlatten),
+        ];
+        for (data, compress_qtq, encoding) in cases {
+            for compressed in [false, true] {
+                let file_compress = if compressed {
+                    FileCompress::Zstd(DEFAULT_ZSTD_LEVEL)
+                } else {
+                    FileCompress::None
+                };
+                let opts = TileOptions {
+                    compress_qtq,
+                    file_compress,
+                    accuracy: 0.5,
+                    ..opts_l0(16)
+                };
+                let table = encode_table(data, 14, 14, &opts);
+                let record = table_blobs(&table).swap_remove(FIRST_TILE_BLOB);
+                let mut reader = TileReader::open(Cursor::new(table), true).unwrap();
+                let info = reader.inspect_tile(0, 0, 0).unwrap();
+                assert_eq!((info.encoding, info.compressed), (encoding, compressed));
+                assert_eq!(info.stored_bytes, record.len() as u64);
+                assert_eq!(info.expanded_bytes, 16 * 16 * 4);
+                let body = &record[TILE_HEADER_SIZE..];
+                let body_len = if compressed {
+                    zstd::decode_all(body).unwrap().len()
+                } else {
+                    body.len()
+                };
+                assert_eq!(info.uncompressed_bytes, body_len as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn level_tiles_lists_every_level() {
+        let (w, h) = (42u32, 42u32);
+        let opts = TileOptions {
+            lod_count: None,
+            ..opts_l0(16)
+        };
+        let table = encode_table(&holey_grid(w, h), w, h, &opts);
+        let mut reader = TileReader::open(Cursor::new(table), true).unwrap();
+        for level in reader.metadata().levels() {
+            let tiles = reader.level_tiles(level.lod).unwrap();
+            let at = reader.level_tiles_at(level.lod).unwrap();
+            assert_eq!(tiles.len(), level.tile_count());
+            assert_eq!(format!("{tiles:?}"), format!("{at:?}"));
+            for (i, info) in tiles.iter().enumerate() {
+                let i = i as u32;
+                assert_eq!(
+                    (info.lod, info.tile_x, info.tile_y),
+                    (level.lod, i % level.count_x, i / level.count_x)
+                );
+            }
+        }
+        assert!(matches!(
+            reader.level_tiles(3),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            reader.level_tiles_at(3),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(reader.inspect_tile(0, 3, 0).is_err());
+    }
+
+    #[test]
+    fn inspect_tile_of_null_tile() {
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 14, 14, opts_l0(16)).unwrap();
+        writer.add_null_tile_at(0, 0, 0).unwrap();
+        let table = writer.finish().unwrap().into_inner();
+        let mut reader = TileReader::open(Cursor::new(table), true).unwrap();
+        let info = reader.inspect_tile(0, 0, 0).unwrap();
+        assert_eq!(info.encoding, TileEncoding::Null);
+        assert!(!info.compressed);
+        assert_eq!(
+            (
+                info.stored_bytes,
+                info.uncompressed_bytes,
+                info.expanded_bytes
+            ),
+            (0, 0, 0)
+        );
+        assert!(info.min_height.is_nan() && info.max_height.is_nan());
+    }
+
+    #[test]
+    fn inspect_tile_rejects_bad_records() {
+        let bad_flags = header_only_record(0x8000);
+        for record in [&bad_flags[..], &[0u8; 5]] {
+            let mut writer = blob_table::Writer::new(Cursor::new(Vec::new()), 3).unwrap();
+            let m = metadata((1, 1), (14, 14), 16, 2);
+            writer.add_blob(&write_metadata(&m).unwrap()).unwrap();
+            writer.add_blob(&[0u8; 8]).unwrap();
+            writer.add_blob(record).unwrap();
+            let table = writer.finish().unwrap().into_inner();
+            let mut reader = TileReader::open(Cursor::new(table), true).unwrap();
+            assert!(reader.inspect_tile(0, 0, 0).is_err());
+            assert!(reader.inspect_tile_at(0, 0, 0).is_err());
         }
     }
 
