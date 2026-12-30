@@ -67,7 +67,8 @@ pub(crate) fn encode_body(
 }
 
 /// [`encode_body`] that may also encode QTQ leaves against `prediction`
-/// (ignored in lossless mode).
+/// (ignored in lossless mode). Such a body is never flattened: the section
+/// planes would be stored for nothing under Parent leaves.
 pub(crate) fn encode_body_with_parent(
     floats: &[f32],
     width: u32,
@@ -95,9 +96,15 @@ pub(crate) fn encode_body_with_parent(
         let mut working: Cow<[f32]> = Cow::Borrowed(floats);
         let mut qtq_accuracy = accuracy;
 
+        let prediction = prediction.filter(|_| accuracy > 0.0);
+
         // NaN (all holes) fails the comparison and skips FLATTEN. Lossless
         // mode skips it too: rounding the residuals to f32 is not exact.
-        if accuracy > 0.0 && width >= MIN_FLATTEN_WIDTH && max - min > FLATTEN_MIN_HEIGHT_DIFF {
+        if prediction.is_none()
+            && accuracy > 0.0
+            && width >= MIN_FLATTEN_WIDTH
+            && max - min > FLATTEN_MIN_HEIGHT_DIFF
+        {
             let mut flat = floats.to_vec();
             let devision = flatten::devision_for_width(width)?;
             let (header, rounding_error) = flatten::flatten_ols(&mut flat, width, devision)?;
@@ -120,15 +127,8 @@ pub(crate) fn encode_body_with_parent(
         }
 
         flags |= FLAG_COMPRESSION_QTQ;
-        let parent = prediction
-            .filter(|_| accuracy > 0.0)
-            .map(|prediction| qtq::ParentRef {
-                original: floats,
-                prediction,
-                accuracy,
-            });
         let (tree, used_parent) =
-            qtq::compress_qtq_with_parent(&working, width, qtq_accuracy, parent.as_ref())?;
+            qtq::compress_qtq_with_parent(&working, width, qtq_accuracy, prediction)?;
         if used_parent {
             flags |= FLAG_PARENT_RESIDUAL;
         }
@@ -157,10 +157,6 @@ pub(crate) fn decode_body(
     flags: u16,
     prediction: Option<&[f32]>,
 ) -> Result<Vec<f32>> {
-    let decompress = |tree: &[u8]| match prediction {
-        Some(prediction) => qtq::decompress_qtq_with_parent(tree, width, prediction),
-        None => qtq::decompress_qtq(tree, width).map(|floats| (floats, Vec::new())),
-    };
     let pixels = (width as usize)
         .checked_mul(width as usize)
         .ok_or(Error::BadWidth(width))?;
@@ -187,7 +183,10 @@ pub(crate) fn decode_body(
     }
 
     if flags & FLAG_FLATTEN_OLS == 0 {
-        return Ok(decompress(body)?.0);
+        return match prediction {
+            Some(prediction) => qtq::decompress_qtq_with_parent(body, width, prediction),
+            None => qtq::decompress_qtq(body, width),
+        };
     }
 
     // FLATTEN header: devision_log2 then devision^2 section headers. The
@@ -214,11 +213,8 @@ pub(crate) fn decode_body(
     }
 
     let (header, qtq_data) = body.split_at(flatten_size);
-    let (mut floats, parent_samples) = decompress(qtq_data)?;
+    let mut floats = qtq::decompress_qtq(qtq_data, width)?;
     flatten::unflatten_ols(&mut floats, width, header)?;
-    for (i, v) in parent_samples {
-        floats[i] = v;
-    }
     Ok(floats)
 }
 

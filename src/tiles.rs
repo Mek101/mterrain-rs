@@ -70,7 +70,8 @@ pub struct TileOptions {
     pub lod_count: Option<u8>,
     /// Let [`TileEncoder::encode_child_f32`] store level-0 tiles as
     /// corrections to a prediction from their level-1 parent. Such a tile is
-    /// smaller but cannot be decoded without its parent. Needs `compress_qtq`,
+    /// smaller but cannot be decoded without its parent, and is never
+    /// flattened. Needs `compress_qtq`,
     /// a non-zero `accuracy` and at least two levels to have any effect. When
     /// false the output is the same as without the feature.
     pub parent_residual: bool,
@@ -1011,6 +1012,9 @@ fn validate_tile_flags(flags: u16) -> Result<()> {
     }
     if flags & FLAG_PARENT_RESIDUAL != 0 && flags & FLAG_COMPRESSION_QTQ == 0 {
         return Err(Error::BadFlags("parent residuals require QTQ".into()));
+    }
+    if flags & FLAG_PARENT_RESIDUAL != 0 && flags & FLAG_FLATTEN_OLS != 0 {
+        return Err(Error::BadFlags("parent residuals exclude FLATTEN".into()));
     }
     Ok(())
 }

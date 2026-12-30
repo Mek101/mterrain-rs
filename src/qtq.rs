@@ -134,16 +134,6 @@ impl PxRegion {
 // Encoder
 // ---------------------------------------------------------------------------
 
-/// What Parent leaves are encoded against. Both grids are `width * width`.
-pub(crate) struct ParentRef<'a> {
-    /// The source heights (before FLATTEN).
-    pub original: &'a [f32],
-    /// The prediction from the decoded parent tile, NaN where there is none.
-    pub prediction: &'a [f32],
-    /// Maximum absolute error of a Parent leaf.
-    pub accuracy: f32,
-}
-
 /// `(levels without holes, levels with holes)` of a packed data encoding.
 fn levels_of(data_encoding: u8) -> Option<(u32, u32)> {
     match data_encoding {
@@ -216,7 +206,9 @@ struct EncCtx<'a> {
     /// decoder cannot represent any quantized block, so only FLOAT and
     /// ONLY_HOLE leaves are emitted (lossless).
     float_only: bool,
-    parent: Option<&'a ParentRef<'a>>,
+    /// The prediction from the decoded parent tile that Parent leaves are
+    /// corrections to, NaN where there is none. Same size as `data`.
+    prediction: Option<&'a [f32]>,
 }
 
 impl EncCtx<'_> {
@@ -232,14 +224,14 @@ impl EncCtx<'_> {
     /// The smallest Parent leaf under `limit` bytes whose every sample, as the
     /// decoder reconstructs it, is within the parent accuracy.
     fn plan_parent_leaf(&self, region: PxRegion, has_hole: bool, limit: u64) -> Option<Leaf> {
-        let p = self.parent?;
+        let prediction = self.prediction?;
         let (mut min, mut max) = (f32::NAN, f32::NAN);
         for i in self.indices(region) {
-            let h = p.original[i];
+            let h = self.data[i];
             if is_hole(h) {
                 continue;
             }
-            let r = h - p.prediction[i];
+            let r = h - prediction[i];
             if !r.is_finite() {
                 return None;
             }
@@ -250,11 +242,11 @@ impl EncCtx<'_> {
             return None;
         }
 
-        let accuracy = f64::from(p.accuracy);
+        let accuracy = self.accuracy;
         let fits = |decode: &dyn Fn(f32) -> f32| {
             self.indices(region).all(|i| {
-                let h = p.original[i];
-                let pred = p.prediction[i];
+                let h = self.data[i];
+                let pred = prediction[i];
                 is_hole(h) || (f64::from(pred + decode(h - pred)) - f64::from(h)).abs() <= accuracy
             })
         };
@@ -564,8 +556,8 @@ impl EncNode {
         let leaf = self.leaf;
         let meta = (self.depth << 4) | (leaf.data_encoding << 1) | u8::from(self.has_hole);
         out.push(meta);
-        if let (DATA_ENCODE_PARENT, Some(parent)) = (leaf.data_encoding, ctx.parent) {
-            self.save_parent(ctx, parent, out);
+        if let (DATA_ENCODE_PARENT, Some(prediction)) = (leaf.data_encoding, ctx.prediction) {
+            self.save_parent(ctx, prediction, out);
             return true;
         }
         self.encode_min_max(ctx, out);
@@ -591,7 +583,7 @@ impl EncNode {
     }
 
     /// Everything of a Parent leaf after its meta byte.
-    fn save_parent(&self, ctx: &EncCtx, parent: &ParentRef, out: &mut Vec<u8>) {
+    fn save_parent(&self, ctx: &EncCtx, prediction: &[f32], out: &mut Vec<u8>) {
         let leaf = self.leaf;
         out.push(leaf.sub_encoding);
         // The range is already exactly representable as half floats.
@@ -604,7 +596,7 @@ impl EncNode {
         let levels = if self.has_hole { holed } else { full };
         let step = data_step(leaf.dec_min, leaf.dec_max, levels);
         let values = ctx.indices(self.region).map(|i| {
-            let r = parent.original[i] - parent.prediction[i];
+            let r = ctx.data[i] - prediction[i];
             quantize(r, leaf.dec_min, step, full, levels)
         });
         pack(leaf.sub_encoding, values, out);
@@ -659,7 +651,7 @@ pub(crate) fn compress_qtq_with_parent(
     data: &[f32],
     width: u32,
     accuracy: f32,
-    parent: Option<&ParentRef>,
+    prediction: Option<&[f32]>,
 ) -> Result<(Vec<u8>, bool)> {
     validate_accuracy(accuracy)?;
     if width < 2 || !width.is_power_of_two() {
@@ -668,10 +660,9 @@ pub(crate) fn compress_qtq_with_parent(
     let expected = (width as usize)
         .checked_mul(width as usize)
         .ok_or(Error::BadWidth(width))?;
-    let parent_lengths = parent.map(|p| [p.original.len(), p.prediction.len()]);
-    for got in [data.len()]
+    for got in [Some(data.len()), prediction.map(<[f32]>::len)]
         .into_iter()
-        .chain(parent_lengths.into_iter().flatten())
+        .flatten()
     {
         if got != expected {
             return Err(Error::BadDataLength { expected, got });
@@ -686,7 +677,7 @@ pub(crate) fn compress_qtq_with_parent(
         dh_main: 0.0,
         collapsed: false,
         float_only: false,
-        parent,
+        prediction,
     };
     let mut root = EncNode::build(&ctx, PxRegion::new(width), 0);
     let (root_min, root_max) = (root.min, root.max);
@@ -732,13 +723,6 @@ pub(crate) fn compress_qtq_with_parent(
 // Decoder
 // ---------------------------------------------------------------------------
 
-/// Parent-leaf state of one decode.
-struct DecParent<'a> {
-    prediction: Option<&'a [f32]>,
-    /// Reconstructed `(index, height)` of every Parent-leaf sample.
-    samples: Vec<(usize, f32)>,
-}
-
 struct DecNode {
     region: PxRegion,
     depth: u8,
@@ -769,7 +753,7 @@ impl DecNode {
         input: &[u8],
         pos: &mut usize,
         root: (f32, f32),
-        parent: &mut DecParent,
+        prediction: Option<&[f32]>,
     ) -> Result<()> {
         if *pos >= input.len() {
             return Err(Error::BadQtq("unexpected end of data".into()));
@@ -781,7 +765,7 @@ impl DecNode {
             *pos += 1;
             self.has_hole = meta & 1 != 0;
             if self.data_encoding == DATA_ENCODE_PARENT {
-                return self.decode_parent(data, window_width, input, pos, parent);
+                return self.decode_parent(data, window_width, input, pos, prediction);
             }
             self.decode_min_max(input, pos, root.0, root.1)?;
             match self.data_encoding {
@@ -807,7 +791,7 @@ impl DecNode {
         let h = self.h_encoding;
         for reg in regions {
             let mut child = DecNode::new(reg, d, h);
-            child.load(data, window_width, input, pos, root, parent)?;
+            child.load(data, window_width, input, pos, root, prediction)?;
         }
         Ok(())
     }
@@ -818,10 +802,9 @@ impl DecNode {
         w: u32,
         input: &[u8],
         pos: &mut usize,
-        parent: &mut DecParent,
+        prediction: Option<&[f32]>,
     ) -> Result<()> {
-        let prediction = parent
-            .prediction
+        let prediction = prediction
             .ok_or_else(|| Error::BadQtq("Parent leaf without a parent prediction".into()))?;
         let mut take = |n: usize| {
             let bytes = input
@@ -881,7 +864,6 @@ impl DecNode {
                 p + (f64::from(min) + f64::from(q) * step) as f32
             };
             data[i] = value;
-            parent.samples.push((i, value));
         }
         Ok(())
     }
@@ -1156,47 +1138,34 @@ pub fn decompress_qtq(input: &[u8], width: u32) -> Result<Vec<f32>> {
 /// Decompress QTQ and return the number of consumed input bytes. Used by the
 /// tiled format to account for a preceding FLATTEN header.
 pub(crate) fn decompress_qtq_counted(input: &[u8], width: u32) -> Result<(Vec<f32>, usize)> {
-    let mut parent = DecParent {
-        prediction: None,
-        samples: Vec::new(),
-    };
-    decompress_qtq_inner(input, width, &mut parent)
+    decompress_qtq_inner(input, width, None)
 }
 
-/// Heights and the `(index, height)` of the Parent-leaf samples among them.
-pub(crate) type ParentDecoded = (Vec<f32>, Vec<(usize, f32)>);
-
-/// Decompress a QTQ payload that may hold Parent leaves, also returning the
-/// `(index, height)` of their samples: whatever is added to the grid afterwards
-/// (FLATTEN planes) must not apply to them. The whole input must be consumed.
+/// [`decompress_qtq`] for a payload that may hold Parent leaves.
 pub(crate) fn decompress_qtq_with_parent(
     input: &[u8],
     width: u32,
     prediction: &[f32],
-) -> Result<ParentDecoded> {
+) -> Result<Vec<f32>> {
     if prediction.len() as u64 != u64::from(width) * u64::from(width) {
         return Err(Error::InvalidArgument(
             "parent prediction does not match the tile size".into(),
         ));
     }
-    let mut parent = DecParent {
-        prediction: Some(prediction),
-        samples: Vec::new(),
-    };
-    let (data, consumed) = decompress_qtq_inner(input, width, &mut parent)?;
+    let (data, consumed) = decompress_qtq_inner(input, width, Some(prediction))?;
     if consumed != input.len() {
         return Err(Error::BadQtq(format!(
             "trailing bytes after QTQ tree: consumed {consumed} of {}",
             input.len()
         )));
     }
-    Ok((data, parent.samples))
+    Ok(data)
 }
 
 fn decompress_qtq_inner(
     input: &[u8],
     width: u32,
-    parent: &mut DecParent,
+    prediction: Option<&[f32]>,
 ) -> Result<(Vec<f32>, usize)> {
     if width < 2 || !width.is_power_of_two() {
         return Err(Error::BadWidth(width));
@@ -1225,7 +1194,7 @@ fn decompress_qtq_inner(
         input,
         &mut pos,
         (root_min, root_max),
-        parent,
+        prediction,
     )?;
     Ok((data, pos))
 }

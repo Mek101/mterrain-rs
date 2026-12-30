@@ -3,8 +3,8 @@
 use std::io::Cursor;
 
 use mterrain_rs::{
-    DecodedTile, EncodedTile, Error, FileCompress, ParentTile, TileGeometry, TileOptions,
-    TileReader, TileWriter, decode_tile, decode_tile_with_parent,
+    DecodedTile, EncodedTile, Error, FileCompress, ParentTile, TileEncoding, TileGeometry,
+    TileOptions, TileReader, TileWriter, decode_tile, decode_tile_with_parent,
 };
 
 const SIZE: u32 = 225;
@@ -158,6 +158,27 @@ fn lossless_and_unreachable_threshold_stay_independent() {
         blobs(&build(&data, threshold)),
         blobs(&build(&data, options(2, 0.5, false)))
     );
+}
+
+#[test]
+fn only_dependent_tiles_skip_flatten() {
+    let data = terrain();
+    let independent = build(&data, options(2, 0.5, false));
+    let flattened = open(&independent)
+        .level_tiles(0)
+        .unwrap()
+        .iter()
+        .any(|t| t.encoding == TileEncoding::QtqFlatten);
+    assert!(flattened, "the terrain should trigger FLATTEN");
+
+    for info in open(&build(&data, options(2, 0.5, true)))
+        .level_tiles(0)
+        .unwrap()
+    {
+        if info.parent_dependent {
+            assert_eq!(info.encoding, TileEncoding::Qtq);
+        }
+    }
 }
 
 /// The first dependent level-0 tile of `table`.
