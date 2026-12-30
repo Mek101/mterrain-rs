@@ -22,6 +22,9 @@ pub const FLAG_COMPRESSION_QTQ: u16 = 4;
 pub const FLAG_COMPRESSION_QOI: u16 = 8;
 pub const FLAG_COMPRESSION_PNG: u16 = 16;
 pub const FLAG_COMPRESSION_ZSTD: u16 = 128;
+/// Tile records only: some QTQ leaves are corrections to a prediction from the
+/// parent tile.
+pub const FLAG_PARENT_RESIDUAL: u16 = 256;
 
 /// Flag bits valid on a generic (non-heightmap) image.
 pub const KNOWN_IMAGE_FLAGS: u16 =

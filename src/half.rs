@@ -64,6 +64,28 @@ pub fn half_to_float(h: u16) -> f32 {
     f32::from_bits(half_to_uint32(h))
 }
 
+/// The largest finite half float `<= v`, or `None` if there is none.
+pub fn half_floor(v: f32) -> Option<u16> {
+    // `float_to_half` truncates toward zero (and flushes tiny values to zero),
+    // so only a result above `v` needs one step down.
+    let h = float_to_half(v);
+    let h = if half_to_float(h) <= v {
+        h
+    } else if h == 0 {
+        0x8001
+    } else if h & 0x8000 == 0 {
+        h - 1
+    } else {
+        h + 1
+    };
+    half_to_float(h).is_finite().then_some(h)
+}
+
+/// The smallest finite half float `>= v`, or `None` if there is none.
+pub fn half_ceil(v: f32) -> Option<u16> {
+    half_floor(-v).map(|h| h ^ 0x8000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,6 +120,19 @@ mod tests {
     fn nan() {
         let h = float_to_half(f32::NAN);
         assert!(half_to_float(h).is_nan());
+    }
+
+    #[test]
+    fn directed_rounding_brackets_the_value() {
+        for v in [
+            0.0f32, 1e-10, -1e-10, 0.1, -0.1, 1234.567, -1234.567, 65504.0,
+        ] {
+            let lo = half_to_float(half_floor(v).unwrap());
+            let hi = half_to_float(half_ceil(v).unwrap());
+            assert!(lo <= v && v <= hi, "{v}: [{lo}, {hi}]");
+        }
+        assert_eq!(half_ceil(70000.0), None);
+        assert_eq!(half_floor(-70000.0), None);
     }
 
     #[test]

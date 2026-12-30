@@ -25,6 +25,7 @@ mod heightmap;
 mod image;
 mod lod;
 mod metadata;
+mod parent;
 mod qtq;
 mod tiles;
 
@@ -38,8 +39,8 @@ pub use format::{
 pub use lod::{GridWindow, TileGeometry, downsample, extract_tile};
 pub use metadata::{LevelInfo, Metadata, read_metadata, write_metadata};
 pub use tiles::{
-    DecodedTile, EncodedTile, TileEncoder, TileEncoding, TileInspect, TileOptions, TileReader,
-    TileWriter, decode_tile,
+    DecodedTile, EncodedTile, ParentTile, TileEncoder, TileEncoding, TileInspect, TileOptions,
+    TileReader, TileWriter, decode_tile, decode_tile_with_parent,
 };
 
 use thiserror::Error;

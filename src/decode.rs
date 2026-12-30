@@ -111,6 +111,6 @@ pub fn decode(payload: &[u8], options: &DecodeOptions) -> Result<DecodedImage> {
 }
 
 fn decode_heightmap(header: &Header, data: &[u8]) -> Result<Vec<u8>> {
-    let floats = heightmap::decode_body(data, header.width, header.flags)?;
+    let floats = heightmap::decode_body(data, header.width, header.flags, None)?;
     Ok(heightmap::to_le_bytes(&floats))
 }

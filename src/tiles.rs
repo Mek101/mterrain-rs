@@ -9,7 +9,15 @@
 //!   `lod` order and row-major within a level. A tile record is a 14-byte
 //!   clear header followed by the optionally Zstd-compressed body. A null
 //!   tile (no mesh) is a zero-length blob with `(NaN, NaN)` node bounds.
+//!
+//! With [`TileOptions::parent_residual`], a level-0 record may carry the
+//! parent-residual flag: some of its QTQ leaves then store corrections to a
+//! bilinear prediction from the decoded level-1 parent tile, which is needed to
+//! decode it. Level-1 records never depend on another record.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek};
 use std::ops::Range;
 
@@ -19,16 +27,18 @@ use crate::bounds::{self, BoundsBuilder, NodeBounds, TileStats};
 use crate::compress;
 use crate::format::{
     BOUNDS_BLOB, DEFAULT_ZSTD_LEVEL, FIRST_TILE_BLOB, FLAG_COMPRESSION_QTQ, FLAG_COMPRESSION_ZSTD,
-    FLAG_FLATTEN_OLS, FLATTEN_SECTION_HEADER_SIZE, FLATTEN_SECTION_WIDTH, FileCompress,
-    MAX_TILE_SIZE, METADATA_BLOB, METADATA_SIZE, MIN_BLOCK_SIZE, MIN_TILE_SIZE, QTQ_HEADER_SIZE,
-    TILE_HEADER_SIZE,
+    FLAG_FLATTEN_OLS, FLAG_PARENT_RESIDUAL, FLATTEN_SECTION_HEADER_SIZE, FLATTEN_SECTION_WIDTH,
+    FileCompress, MAX_TILE_SIZE, METADATA_BLOB, METADATA_SIZE, MIN_BLOCK_SIZE, MIN_TILE_SIZE,
+    QTQ_HEADER_SIZE, TILE_HEADER_SIZE,
 };
 use crate::heightmap;
 use crate::metadata::{self, LevelInfo, Metadata};
+use crate::parent;
 use crate::qtq;
 use crate::{Error, Result};
 
-const KNOWN_TILE_FLAGS: u16 = FLAG_FLATTEN_OLS | FLAG_COMPRESSION_QTQ | FLAG_COMPRESSION_ZSTD;
+const KNOWN_TILE_FLAGS: u16 =
+    FLAG_FLATTEN_OLS | FLAG_COMPRESSION_QTQ | FLAG_COMPRESSION_ZSTD | FLAG_PARENT_RESIDUAL;
 
 /// Options controlling tiled heightmap encoding.
 #[derive(Debug, Clone)]
@@ -58,6 +68,16 @@ pub struct TileOptions {
     /// where a single tile covers the map (capped at `MAX_LOD + 1` levels).
     /// `Some(n)` must be in `1..=` that depth.
     pub lod_count: Option<u8>,
+    /// Let [`TileEncoder::encode_child_f32`] store level-0 tiles as
+    /// corrections to a prediction from their level-1 parent. Such a tile is
+    /// smaller but cannot be decoded without its parent. Needs `compress_qtq`,
+    /// a non-zero `accuracy` and at least two levels to have any effect. When
+    /// false the output is the same as without the feature.
+    pub parent_residual: bool,
+    /// A dependent record is kept only if it is more than this many bytes
+    /// smaller than the independent one (see
+    /// [`TileOptions::parent_residual`]).
+    pub parent_min_savings: usize,
 }
 
 impl Default for TileOptions {
@@ -72,6 +92,8 @@ impl Default for TileOptions {
             horizontal_scale: 1.0,
             height_offset: 0.0,
             lod_count: None,
+            parent_residual: false,
+            parent_min_savings: 0,
         }
     }
 }
@@ -168,6 +190,9 @@ pub struct TileInspect {
     pub encoding: TileEncoding,
     /// Whether the body is Zstd-compressed.
     pub compressed: bool,
+    /// Whether decoding needs the parent tile (see
+    /// [`TileOptions::parent_residual`]).
+    pub parent_dependent: bool,
     /// Size of the record in the table, clear header included.
     pub stored_bytes: u64,
     /// Declared body size once decompressed, still in its `encoding`, header
@@ -242,6 +267,7 @@ fn inspect_tile_from_prefix(
             tile_y,
             encoding: TileEncoding::Null,
             compressed: false,
+            parent_dependent: false,
             stored_bytes: 0,
             uncompressed_bytes: 0,
             expanded_bytes: 0,
@@ -273,6 +299,7 @@ fn inspect_tile_from_prefix(
         tile_y,
         encoding,
         compressed,
+        parent_dependent: header.flags & FLAG_PARENT_RESIDUAL != 0,
         stored_bytes: length as u64,
         uncompressed_bytes: header.data_size_before as u64,
         expanded_bytes: u64::from(stored_side) * u64::from(stored_side) * 4,
@@ -315,9 +342,7 @@ impl std::fmt::Debug for TileEncoder {
 }
 
 impl TileEncoder {
-    /// Encode one full tile of `stored_side * stored_side` heights (NaN =
-    /// hole).
-    fn encode(&mut self, data: &[f32]) -> Result<EncodedTile> {
+    fn check_length(&self, data: &[f32]) -> Result<()> {
         let stored_side = self.options.stored_side;
         let expected = (stored_side as usize) * (stored_side as usize);
         if data.len() != expected {
@@ -326,9 +351,16 @@ impl TileEncoder {
                 got: data.len(),
             });
         }
+        Ok(())
+    }
 
+    /// Encode one full tile of `stored_side * stored_side` heights (NaN =
+    /// hole).
+    fn encode(&mut self, data: &[f32]) -> Result<EncodedTile> {
+        self.check_length(data)?;
+        let stored_side = self.options.stored_side;
         let (record, min, max) =
-            encode_tile_floats(data, &self.options, stored_side, self.zstd.as_mut())?;
+            encode_tile_floats(data, &self.options, stored_side, self.zstd.as_mut(), None)?;
         Ok(EncodedTile {
             record,
             min,
@@ -336,6 +368,7 @@ impl TileEncoder {
             stats: TileStats::compute(data, stored_side as usize, self.options.border),
             stored_side,
             border: self.options.border,
+            dependency: None,
         })
     }
 
@@ -350,6 +383,126 @@ impl TileEncoder {
     pub fn encode_f32(&mut self, data: &[f32]) -> Result<EncodedTile> {
         self.encode(data)
     }
+
+    /// Decode an encoded level-1 tile, to encode its four children against.
+    /// Children are predicted from exactly what the table will hold, so add
+    /// the same `parent` tile to the writer afterwards (or before).
+    pub fn decode_parent(&self, parent: &EncodedTile) -> Result<ParentTile> {
+        if parent.stored_side != self.options.stored_side || parent.border != self.options.border {
+            return Err(Error::InvalidArgument(
+                "parent tile was produced with different tile options".into(),
+            ));
+        }
+        if parent.dependency.is_some() {
+            return Err(Error::InvalidArgument(
+                "a parent tile cannot itself depend on a parent".into(),
+            ));
+        }
+
+        let header = TileHeader::parse(&parent.record, parent.stored_side)?;
+        Ok(ParentTile {
+            pixels: decode_record_floats(&parent.record, &header, parent.stored_side, None)?,
+            hash: record_hash(&parent.record),
+            stored_side: parent.stored_side,
+            border: parent.border,
+        })
+    }
+
+    /// Encode level-0 tile `(tile_x, tile_y)`, which may be stored as
+    /// corrections to `parent`, the level-1 tile `(tile_x / 2, tile_y / 2)`.
+    ///
+    /// The dependent form is used only with [`TileOptions::parent_residual`]
+    /// and when it saves more than [`TileOptions::parent_min_savings`] bytes;
+    /// otherwise this is [`TileEncoder::encode_f32`]. A dependent tile can
+    /// only be added at these coordinates of level 0.
+    pub fn encode_child_f32(
+        &mut self,
+        data: &[f32],
+        tile_x: u32,
+        tile_y: u32,
+        parent: &ParentTile,
+    ) -> Result<EncodedTile> {
+        if parent.stored_side != self.options.stored_side || parent.border != self.options.border {
+            return Err(Error::InvalidArgument(
+                "parent tile was decoded with different tile options".into(),
+            ));
+        }
+        let independent = self.encode(data)?;
+        if !self.options.parent_residual {
+            return Ok(independent);
+        }
+
+        let side = self.options.stored_side;
+        let prediction = parent::predict(
+            &parent.pixels,
+            side as usize,
+            self.options.border,
+            tile_x,
+            tile_y,
+        );
+
+        let (record, ..) = encode_tile_floats(
+            data,
+            &self.options,
+            side,
+            self.zstd.as_mut(),
+            Some(&prediction),
+        )?;
+
+        let header = TileHeader::parse(&record, side)?;
+        let smaller =
+            record.len().saturating_add(self.options.parent_min_savings) < independent.record.len();
+        if header.flags & FLAG_PARENT_RESIDUAL == 0 || !smaller {
+            return Ok(independent);
+        }
+
+        Ok(EncodedTile {
+            record,
+            dependency: Some(Dependency {
+                tile_x,
+                tile_y,
+                parent_hash: parent.hash,
+            }),
+            ..independent
+        })
+    }
+
+    /// [`TileEncoder::encode_child_f32`] for `stored_side * stored_side * 4`
+    /// bytes of little-endian f32.
+    pub fn encode_child_bytes(
+        &mut self,
+        data: &[u8],
+        tile_x: u32,
+        tile_y: u32,
+        parent: &ParentTile,
+    ) -> Result<EncodedTile> {
+        self.encode_child_f32(&heightmap::from_le_bytes(data)?, tile_x, tile_y, parent)
+    }
+}
+
+/// A decoded level-1 tile that level-0 tiles can be encoded against; see
+/// [`TileEncoder::decode_parent`].
+#[derive(Debug, Clone)]
+pub struct ParentTile {
+    pixels: Vec<f32>,
+    /// Hash of the record it was decoded from.
+    hash: u64,
+    stored_side: u32,
+    border: u8,
+}
+
+/// What a dependent record was encoded for and against.
+#[derive(Debug, Clone, Copy)]
+struct Dependency {
+    tile_x: u32,
+    tile_y: u32,
+    parent_hash: u64,
+}
+
+fn record_hash(record: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(record);
+    hasher.finish()
 }
 
 /// A tile encoded by a [`TileEncoder`], ready for
@@ -362,6 +515,7 @@ pub struct EncodedTile {
     stats: TileStats,
     stored_side: u32,
     border: u8,
+    dependency: Option<Dependency>,
 }
 
 impl EncodedTile {
@@ -399,6 +553,10 @@ pub struct TileWriter<W: std::io::Write + Seek> {
     /// Running level-0 height range over the added tiles (NaN-aware).
     height_min: f32,
     height_max: f32,
+    /// With `parent_residual`, the hash of each level-1 record, by blob.
+    parent_hashes: HashMap<usize, u64>,
+    /// `(parent blob, hash it must have)` of each dependent tile.
+    dependencies: Vec<(usize, u64)>,
 }
 
 impl<W: std::io::Write + Seek> TileWriter<W> {
@@ -448,6 +606,8 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
             total,
             height_min: f32::NAN,
             height_max: f32::NAN,
+            parent_hashes: HashMap::new(),
+            dependencies: Vec::new(),
         })
     }
 
@@ -486,11 +646,19 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
                 "encoded tile was produced with different tile options".into(),
             ));
         }
+        let dependency = tile
+            .dependency
+            .map(|d| self.parent_blob(lod, tile_x, tile_y, d))
+            .transpose()?;
 
         self.writer
             .add_blob_at(blob, &tile.record)
             .map_err(table_err)?;
         self.bounds.record(lod, tile_x, tile_y, &tile.stats);
+        self.dependencies.extend(dependency);
+        if self.options.parent_residual && lod == 1 {
+            self.parent_hashes.insert(blob, record_hash(&tile.record));
+        }
         // The global height range describes the level-0 map; coarser levels
         // are filtered from it and lie within its extremes.
         if lod == 0 {
@@ -499,6 +667,32 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         }
 
         Ok(())
+    }
+
+    /// Check that a dependent tile may go at `(lod, tile_x, tile_y)`, and
+    /// return its parent's blob with the hash that record must have.
+    fn parent_blob(
+        &self,
+        lod: u8,
+        tile_x: u32,
+        tile_y: u32,
+        dependency: Dependency,
+    ) -> Result<(usize, u64)> {
+        if !self.options.parent_residual {
+            return Err(Error::InvalidArgument(
+                "this writer does not have parent_residual enabled".into(),
+            ));
+        }
+        if lod != 0 || (tile_x, tile_y) != (dependency.tile_x, dependency.tile_y) {
+            return Err(Error::InvalidArgument(format!(
+                "tile was encoded as level-0 tile ({}, {}) and cannot be stored elsewhere",
+                dependency.tile_x, dependency.tile_y
+            )));
+        }
+        let (px, py) = self.metadata.parent(lod, tile_x, tile_y).ok_or_else(|| {
+            Error::InvalidArgument("a dependent tile needs a table with a parent level".into())
+        })?;
+        Ok((self.tile_blob(lod + 1, px, py)?, dependency.parent_hash))
     }
 
     /// Store a null tile at `(lod, tile_x, tile_y)` as a
@@ -549,6 +743,17 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
             )));
         }
 
+        if self
+            .dependencies
+            .iter()
+            .any(|(blob, hash)| self.parent_hashes.get(blob) != Some(hash))
+        {
+            return Err(Error::WriterState(
+                "a dependent tile was encoded against a different parent than the one stored"
+                    .into(),
+            ));
+        }
+
         let (min, max) = match self.options.compress_qtq.then_some(self.options.accuracy) {
             Some(accuracy) => bounds::widen_bounds(self.height_min, self.height_max, accuracy),
             None => (self.height_min, self.height_max),
@@ -568,12 +773,109 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
 
 /// Decode one tile record using the shared metadata, its level and its
 /// coordinates within that level.
+///
+/// Fails on a record that depends on its parent (see
+/// [`TileInspect::parent_dependent`]); use [`decode_tile_with_parent`].
 pub fn decode_tile(
     record: &[u8],
     metadata: &Metadata,
     lod: u8,
     tile_x: u32,
     tile_y: u32,
+) -> Result<DecodedTile> {
+    decode_record(record, metadata, lod, tile_x, tile_y, None)
+}
+
+/// [`decode_tile`] with the decoded parent tile, `(tile_x / 2, tile_y / 2)` of
+/// level `lod + 1`, from the same table. `parent` is ignored by a record that
+/// does not depend on it.
+pub fn decode_tile_with_parent(
+    record: &[u8],
+    metadata: &Metadata,
+    lod: u8,
+    tile_x: u32,
+    tile_y: u32,
+    parent: &DecodedTile,
+) -> Result<DecodedTile> {
+    decode_record(record, metadata, lod, tile_x, tile_y, Some(parent))
+}
+
+/// The prediction a dependent record at `(lod, tile_x, tile_y)` is decoded
+/// with.
+fn parent_prediction(
+    metadata: &Metadata,
+    lod: u8,
+    tile_x: u32,
+    tile_y: u32,
+    parent: Option<&DecodedTile>,
+) -> Result<Vec<f32>> {
+    if lod != 0 {
+        return Err(Error::BadFlags(format!(
+            "a tile of LOD level {lod} cannot depend on a parent"
+        )));
+    }
+    let parent = parent.ok_or_else(|| {
+        Error::InvalidArgument("this tile needs its parent tile to be decoded".into())
+    })?;
+    let pixels = parent.to_f32_vec();
+    let side = metadata.stored_side as usize;
+    if metadata.parent(lod, tile_x, tile_y) != Some((parent.tile_x, parent.tile_y))
+        || parent.lod != lod + 1
+        || parent.stored_side != metadata.stored_side
+        || parent.border != metadata.border
+        || pixels.len() != side * side
+    {
+        return Err(Error::InvalidArgument("not the parent of this tile".into()));
+    }
+    Ok(parent::predict(
+        &pixels,
+        side,
+        metadata.border,
+        tile_x,
+        tile_y,
+    ))
+}
+
+/// Inflate and decode the body of a non-null record.
+fn decode_record_floats(
+    record: &[u8],
+    header: &TileHeader,
+    width: u32,
+    prediction: Option<&[f32]>,
+) -> Result<Vec<f32>> {
+    let body = record_body(record, header)?;
+    heightmap::decode_body(&body, width, header.flags, prediction)
+}
+
+/// The body of a non-null record, after Zstd decompression.
+fn record_body<'a>(record: &'a [u8], header: &TileHeader) -> Result<Cow<'a, [u8]>> {
+    let body = &record[TILE_HEADER_SIZE..];
+    let expected = header.data_size_before;
+    let body = if header.flags & FLAG_COMPRESSION_ZSTD != 0 {
+        Cow::Owned(compress::decompress_limited(
+            body,
+            FileCompress::Zstd(DEFAULT_ZSTD_LEVEL),
+            expected,
+        )?)
+    } else {
+        Cow::Borrowed(body)
+    };
+    if body.len() != expected {
+        return Err(Error::BadDataLength {
+            expected,
+            got: body.len(),
+        });
+    }
+    Ok(body)
+}
+
+fn decode_record(
+    record: &[u8],
+    metadata: &Metadata,
+    lod: u8,
+    tile_x: u32,
+    tile_y: u32,
+    parent: Option<&DecodedTile>,
 ) -> Result<DecodedTile> {
     metadata::validate(metadata)?;
 
@@ -605,43 +907,27 @@ pub fn decode_tile(
         });
     }
 
-    let TileHeader {
-        flags,
-        data_size_before,
-        min_height,
-        max_height,
-    } = TileHeader::parse(record, width)?;
+    let header = TileHeader::parse(record, width)?;
+    let prediction = (header.flags & FLAG_PARENT_RESIDUAL != 0)
+        .then(|| parent_prediction(metadata, lod, tile_x, tile_y, parent))
+        .transpose()?;
 
-    let body = &record[TILE_HEADER_SIZE..];
-    let body = if flags & FLAG_COMPRESSION_ZSTD != 0 {
-        let decoded = compress::decompress_limited(
-            body,
-            FileCompress::Zstd(DEFAULT_ZSTD_LEVEL),
-            data_size_before,
-        )?;
-        if decoded.len() != data_size_before {
-            return Err(Error::BadDataLength {
-                expected: data_size_before,
-                got: decoded.len(),
-            });
-        }
-        decoded
-    } else {
-        if body.len() != data_size_before {
-            return Err(Error::BadDataLength {
-                expected: data_size_before,
-                got: body.len(),
-            });
-        }
-        body.to_vec()
-    };
-
-    let pixels = if flags & FLAG_COMPRESSION_QTQ != 0 {
-        heightmap::to_le_bytes(&heightmap::decode_body(&body, width, flags)?)
+    let pixels = if header.flags & FLAG_COMPRESSION_QTQ != 0 {
+        heightmap::to_le_bytes(&decode_record_floats(
+            record,
+            &header,
+            width,
+            prediction.as_deref(),
+        )?)
     } else {
         // Raw f32 body: already in output form (length bounded above).
-        body
+        record_body(record, &header)?.into_owned()
     };
+    let TileHeader {
+        min_height,
+        max_height,
+        ..
+    } = header;
 
     Ok(DecodedTile {
         lod,
@@ -723,6 +1009,9 @@ fn validate_tile_flags(flags: u16) -> Result<()> {
     if flags & FLAG_FLATTEN_OLS != 0 && flags & FLAG_COMPRESSION_QTQ == 0 {
         return Err(Error::BadFlags("FLATTEN requires QTQ".into()));
     }
+    if flags & FLAG_PARENT_RESIDUAL != 0 && flags & FLAG_COMPRESSION_QTQ == 0 {
+        return Err(Error::BadFlags("parent residuals require QTQ".into()));
+    }
     Ok(())
 }
 
@@ -731,8 +1020,15 @@ fn encode_tile_floats(
     options: &TileOptions,
     tile: u32,
     zstd: Option<&mut zstd::bulk::Compressor<'static>>,
+    prediction: Option<&[f32]>,
 ) -> Result<(Vec<u8>, f32, f32)> {
-    let encoded = heightmap::encode_body(floats, tile, options.accuracy, options.compress_qtq)?;
+    let encoded = heightmap::encode_body_with_parent(
+        floats,
+        tile,
+        options.accuracy,
+        options.compress_qtq,
+        prediction,
+    )?;
     let mut flags = encoded.flags;
     let mut body = encoded.body;
 
@@ -877,7 +1173,19 @@ impl<R: Read + Seek> TileReader<R> {
             .open_blob(index, self.verify)
             .map_err(table_err)?;
         let record = read_blob_stream(blob, max_tile_record_size())?;
-        decode_tile(&record, &self.metadata, lod, tile_x, tile_y)
+        match needed_parent(&self.metadata, &record, lod, tile_x, tile_y) {
+            Some((px, py)) => {
+                let (_, index) = locate_tile(&self.metadata, lod + 1, px, py)?;
+                let blob = self
+                    .reader
+                    .open_blob(index, self.verify)
+                    .map_err(table_err)?;
+                let parent_record = read_blob_stream(blob, max_tile_record_size())?;
+                let parent = decode_tile(&parent_record, &self.metadata, lod + 1, px, py)?;
+                decode_tile_with_parent(&record, &self.metadata, lod, tile_x, tile_y, &parent)
+            }
+            None => decode_tile(&record, &self.metadata, lod, tile_x, tile_y),
+        }
     }
 
     /// Describe tile `(tile_x, tile_y)` of level `lod`, reading only its
@@ -925,7 +1233,14 @@ impl<R: ReadAt> TileReader<R> {
             .map_err(table_err)?;
 
         let record = read_blob_stream(blob, max_tile_record_size())?;
-        decode_tile(&record, &self.metadata, lod, tile_x, tile_y)
+        match needed_parent(&self.metadata, &record, lod, tile_x, tile_y) {
+            Some((px, py)) => {
+                // A parent never depends on a tile, so this recurses once.
+                let parent = self.read_tile_at(lod + 1, px, py)?;
+                decode_tile_with_parent(&record, &self.metadata, lod, tile_x, tile_y, &parent)
+            }
+            None => decode_tile(&record, &self.metadata, lod, tile_x, tile_y),
+        }
     }
 
     /// Positional variant of `inspect_tile`, usable concurrently through `&self`.
@@ -956,6 +1271,22 @@ impl<R: ReadAt> TileReader<R> {
         }
         Ok(tiles)
     }
+}
+
+/// Coordinates of the parent that must be read to decode `record`, the
+/// level-0 tile `(tile_x, tile_y)`. `None` for any other record.
+fn needed_parent(
+    metadata: &Metadata,
+    record: &[u8],
+    lod: u8,
+    tile_x: u32,
+    tile_y: u32,
+) -> Option<(u32, u32)> {
+    let flags = u16::from_le_bytes(*record.first_chunk::<2>()?);
+    if lod != 0 || flags & FLAG_PARENT_RESIDUAL == 0 {
+        return None;
+    }
+    metadata.parent(lod, tile_x, tile_y)
 }
 
 fn table_err(e: blob_table::Error) -> Error {

@@ -8,8 +8,8 @@ use std::borrow::Cow;
 
 use crate::flatten;
 use crate::format::{
-    FLAG_COMPRESSION_QTQ, FLAG_FLATTEN_OLS, FLATTEN_MIN_HEIGHT_DIFF, FLATTEN_SECTION_HEADER_SIZE,
-    FLATTEN_SECTION_WIDTH,
+    FLAG_COMPRESSION_QTQ, FLAG_FLATTEN_OLS, FLAG_PARENT_RESIDUAL, FLATTEN_MIN_HEIGHT_DIFF,
+    FLATTEN_SECTION_HEADER_SIZE, FLATTEN_SECTION_WIDTH,
 };
 use crate::qtq;
 use crate::{Error, Result};
@@ -24,7 +24,8 @@ const MIN_QTQ_WIDTH: u32 = 2;
 
 /// An encoded heightmap body and the values for its surrounding header.
 pub(crate) struct EncodedBody {
-    /// `FLAG_COMPRESSION_QTQ` and/or `FLAG_FLATTEN_OLS`.
+    /// `FLAG_COMPRESSION_QTQ`, `FLAG_FLATTEN_OLS` and/or
+    /// `FLAG_PARENT_RESIDUAL`.
     pub flags: u16,
     pub body: Vec<u8>,
     /// Non-hole minimum, or NaN if every sample is a hole.
@@ -61,6 +62,18 @@ pub(crate) fn encode_body(
     width: u32,
     accuracy: f32,
     compress_qtq: bool,
+) -> Result<EncodedBody> {
+    encode_body_with_parent(floats, width, accuracy, compress_qtq, None)
+}
+
+/// [`encode_body`] that may also encode QTQ leaves against `prediction`
+/// (ignored in lossless mode).
+pub(crate) fn encode_body_with_parent(
+    floats: &[f32],
+    width: u32,
+    accuracy: f32,
+    compress_qtq: bool,
+    prediction: Option<&[f32]>,
 ) -> Result<EncodedBody> {
     qtq::validate_accuracy(accuracy)?;
     let expected = (width as usize)
@@ -107,7 +120,19 @@ pub(crate) fn encode_body(
         }
 
         flags |= FLAG_COMPRESSION_QTQ;
-        body.extend_from_slice(&qtq::compress_qtq(&working, width, qtq_accuracy)?);
+        let parent = prediction
+            .filter(|_| accuracy > 0.0)
+            .map(|prediction| qtq::ParentRef {
+                original: floats,
+                prediction,
+                accuracy,
+            });
+        let (tree, used_parent) =
+            qtq::compress_qtq_with_parent(&working, width, qtq_accuracy, parent.as_ref())?;
+        if used_parent {
+            flags |= FLAG_PARENT_RESIDUAL;
+        }
+        body.extend_from_slice(&tree);
     } else {
         body.reserve_exact(floats.len() * 4);
         for v in floats {
@@ -125,8 +150,17 @@ pub(crate) fn encode_body(
 
 /// Decode a `width x width` heightmap body. Only `FLAG_COMPRESSION_QTQ` and
 /// `FLAG_FLATTEN_OLS` in `flags` are interpreted; the body must be consumed
-/// exactly.
-pub(crate) fn decode_body(body: &[u8], width: u32, flags: u16) -> Result<Vec<f32>> {
+/// exactly. `prediction` is required by bodies with Parent leaves.
+pub(crate) fn decode_body(
+    body: &[u8],
+    width: u32,
+    flags: u16,
+    prediction: Option<&[f32]>,
+) -> Result<Vec<f32>> {
+    let decompress = |tree: &[u8]| match prediction {
+        Some(prediction) => qtq::decompress_qtq_with_parent(tree, width, prediction),
+        None => qtq::decompress_qtq(tree, width).map(|floats| (floats, Vec::new())),
+    };
     let pixels = (width as usize)
         .checked_mul(width as usize)
         .ok_or(Error::BadWidth(width))?;
@@ -153,7 +187,7 @@ pub(crate) fn decode_body(body: &[u8], width: u32, flags: u16) -> Result<Vec<f32
     }
 
     if flags & FLAG_FLATTEN_OLS == 0 {
-        return qtq::decompress_qtq(body, width);
+        return Ok(decompress(body)?.0);
     }
 
     // FLATTEN header: devision_log2 then devision^2 section headers. The
@@ -180,8 +214,11 @@ pub(crate) fn decode_body(body: &[u8], width: u32, flags: u16) -> Result<Vec<f32
     }
 
     let (header, qtq_data) = body.split_at(flatten_size);
-    let mut floats = qtq::decompress_qtq(qtq_data, width)?;
+    let (mut floats, parent_samples) = decompress(qtq_data)?;
     flatten::unflatten_ols(&mut floats, width, header)?;
+    for (i, v) in parent_samples {
+        floats[i] = v;
+    }
     Ok(floats)
 }
 
@@ -218,7 +255,7 @@ mod tests {
             let enc = encode_body(&floats, width, 0.01, true).unwrap();
             assert_eq!(enc.flags & FLAG_FLATTEN_OLS, 0, "width {width}");
 
-            let dec = decode_body(&enc.body, width, enc.flags).unwrap();
+            let dec = decode_body(&enc.body, width, enc.flags, None).unwrap();
             for (a, b) in floats.iter().zip(&dec) {
                 assert!((a - b).abs() <= 0.01 + 1e-4, "width {width}: {a} vs {b}");
             }
