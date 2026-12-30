@@ -33,7 +33,7 @@ use crate::format::{
     QTQ_HEADER_SIZE, TILE_HEADER_SIZE,
 };
 use crate::heightmap;
-use crate::metadata::{self, LevelInfo, Metadata};
+use crate::metadata::{self, LevelInfo, Metadata, depth_allows_dependency};
 use crate::parent;
 use crate::qtq;
 use crate::{Error, Result};
@@ -114,8 +114,7 @@ impl TileOptions {
     /// Whether a tile of level `lod` may be stored against its parent (see
     /// [`TileOptions::parent_depth`]).
     fn may_depend(&self, lod: u8) -> bool {
-        let period = u16::from(self.parent_depth) + 1;
-        u16::from(lod) % period != u16::from(self.parent_depth)
+        depth_allows_dependency(self.parent_depth, lod)
     }
 
     /// Resolve `lod_count` against the level-0 tile counts.
@@ -204,9 +203,12 @@ pub struct TileInspect {
     pub encoding: TileEncoding,
     /// Whether the body is Zstd-compressed.
     pub compressed: bool,
-    /// Whether decoding needs the parent tile (see
-    /// [`TileOptions::parent_depth`]).
-    pub parent_dependent: bool,
+    /// The tile of level `lod + 1` whose decoded samples are needed to decode
+    /// this one, or `None` if it decodes on its own (see
+    /// [`TileOptions::parent_depth`]). Pass that tile to
+    /// [`TileReader::read_tile_with_parent`] or [`decode_tile_with_parent`].
+    /// It may itself depend on its parent.
+    pub parent_dependency: Option<(u32, u32)>,
     /// Size of the record in the table, clear header included.
     pub stored_bytes: u64,
     /// Declared body size once decompressed, still in its `encoding`, header
@@ -269,7 +271,7 @@ impl TileHeader {
 fn inspect_tile_from_prefix(
     prefix: &[u8],
     length: usize,
-    stored_side: u32,
+    metadata: &Metadata,
     lod: u8,
     tile_x: u32,
     tile_y: u32,
@@ -281,7 +283,7 @@ fn inspect_tile_from_prefix(
             tile_y,
             encoding: TileEncoding::Null,
             compressed: false,
-            parent_dependent: false,
+            parent_dependency: None,
             stored_bytes: 0,
             uncompressed_bytes: 0,
             expanded_bytes: 0,
@@ -290,6 +292,7 @@ fn inspect_tile_from_prefix(
         });
     }
 
+    let stored_side = metadata.stored_side;
     let header = TileHeader::parse(prefix, stored_side)?;
     let compressed = header.flags & FLAG_COMPRESSION_ZSTD != 0;
     let body_len = length - TILE_HEADER_SIZE;
@@ -313,7 +316,7 @@ fn inspect_tile_from_prefix(
         tile_y,
         encoding,
         compressed,
-        parent_dependent: header.flags & FLAG_PARENT_RESIDUAL != 0,
+        parent_dependency: needed_parent(metadata, prefix, lod, tile_x, tile_y),
         stored_bytes: length as u64,
         uncompressed_bytes: header.data_size_before as u64,
         expanded_bytes: u64::from(stored_side) * u64::from(stored_side) * 4,
@@ -611,6 +614,12 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
             min_height: f32::NAN,
             max_height: f32::NAN,
             lod_count: options.resolve_lod_count(count_x, count_y)?,
+            // Lossless and raw tables never hold a dependent tile.
+            parent_depth: if options.compress_qtq && options.accuracy > 0.0 {
+                options.parent_depth
+            } else {
+                0
+            },
         };
         metadata::validate(&metadata)?;
 
@@ -672,6 +681,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
                 "encoded tile was produced with different tile options".into(),
             ));
         }
+
         let dependency = tile
             .dependency
             .map(|d| self.parent_blob(lod, tile_x, tile_y, d))
@@ -704,20 +714,23 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         tile_y: u32,
         dependency: Dependency,
     ) -> Result<(usize, u64)> {
-        if !self.options.may_depend(lod) {
+        if !self.metadata.may_depend_on_parent(lod) {
             return Err(Error::InvalidArgument(format!(
-                "this writer's parent_depth does not allow a dependent tile at LOD level {lod}"
+                "this table does not allow a dependent tile at LOD level {lod}"
             )));
         }
+
         if (lod, tile_x, tile_y) != (dependency.lod, dependency.tile_x, dependency.tile_y) {
             return Err(Error::InvalidArgument(format!(
                 "tile was encoded as tile ({}, {}) of LOD level {} and cannot be stored elsewhere",
                 dependency.tile_x, dependency.tile_y, dependency.lod
             )));
         }
+
         let (px, py) = self.metadata.parent(lod, tile_x, tile_y).ok_or_else(|| {
             Error::InvalidArgument("a dependent tile needs a table with a parent level".into())
         })?;
+
         Ok((self.tile_blob(lod + 1, px, py)?, dependency.parent_hash))
     }
 
@@ -743,6 +756,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
                 "tile ({tile_x}, {tile_y}) of LOD level {lod} has already been written"
             )));
         }
+
         Ok(blob)
     }
 
@@ -801,7 +815,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
 /// coordinates within that level.
 ///
 /// Fails on a record that depends on its parent (see
-/// [`TileInspect::parent_dependent`]); use [`decode_tile_with_parent`].
+/// [`TileInspect::parent_dependency`]); use [`decode_tile_with_parent`].
 pub fn decode_tile(
     record: &[u8],
     metadata: &Metadata,
@@ -835,11 +849,14 @@ fn parent_prediction(
     tile_y: u32,
     parent: Option<&DecodedTile>,
 ) -> Result<Vec<f32>> {
-    let Some(coordinates) = metadata.parent(lod, tile_x, tile_y) else {
-        return Err(Error::BadFlags(format!(
-            "a tile of LOD level {lod} has no parent to depend on"
-        )));
-    };
+    let coordinates = metadata
+        .parent(lod, tile_x, tile_y)
+        .filter(|_| metadata.may_depend_on_parent(lod))
+        .ok_or_else(|| {
+            Error::BadFlags(format!(
+                "a tile of LOD level {lod} cannot depend on a parent"
+            ))
+        })?;
     let parent = parent.ok_or_else(|| {
         Error::InvalidArgument("this tile needs its parent tile to be decoded".into())
     })?;
@@ -1193,23 +1210,53 @@ impl<R: Read + Seek> TileReader<R> {
         &self.bounds
     }
 
-    /// Read and decode tile `(tile_x, tile_y)` of level `lod`, without reading
-    /// any other tile payload.
+    /// Read and decode tile `(tile_x, tile_y)` of level `lod`.
+    ///
+    /// A tile that depends on its parent also reads and decodes its ancestors,
+    /// every time. To reuse decoded tiles, ask [`TileReader::inspect_tile`]
+    /// which parent is needed and call [`TileReader::read_tile_with_parent`].
+    /// [`Metadata::may_depend_on_parent`] says which levels are concerned.
     pub fn read_tile(&mut self, lod: u8, tile_x: u32, tile_y: u32) -> Result<DecodedTile> {
-        let (_, index) = locate_tile(&self.metadata, lod, tile_x, tile_y)?;
-        let blob = self
-            .reader
-            .open_blob(index, self.verify)
-            .map_err(table_err)?;
-        let record = read_blob_stream(blob, max_tile_record_size())?;
+        let record = self.read_record(lod, tile_x, tile_y)?;
+
         match needed_parent(&self.metadata, &record, lod, tile_x, tile_y) {
             Some((px, py)) => {
-                // Each step goes one level up, so the chain ends.
+                // Each step goes one level up, so the recursion ends.
                 let parent = self.read_tile(lod + 1, px, py)?;
                 decode_tile_with_parent(&record, &self.metadata, lod, tile_x, tile_y, &parent)
             }
             None => decode_tile(&record, &self.metadata, lod, tile_x, tile_y),
         }
+    }
+
+    /// Read tile `(tile_x, tile_y)` of level `lod` and decode it with an
+    /// already decoded `parent`, without reading any other tile payload.
+    ///
+    /// `parent` must be the tile [`TileInspect::parent_dependency`] names, at
+    /// level `lod + 1` of this table: a tile with other coordinates or another
+    /// geometry is rejected, but one from a different table cannot be told
+    /// apart and gives wrong heights. It is ignored by a tile that does not
+    /// depend on it.
+    pub fn read_tile_with_parent(
+        &mut self,
+        lod: u8,
+        tile_x: u32,
+        tile_y: u32,
+        parent: &DecodedTile,
+    ) -> Result<DecodedTile> {
+        let record = self.read_record(lod, tile_x, tile_y)?;
+        decode_tile_with_parent(&record, &self.metadata, lod, tile_x, tile_y, parent)
+    }
+
+    /// The stored bytes of a tile.
+    fn read_record(&mut self, lod: u8, tile_x: u32, tile_y: u32) -> Result<Vec<u8>> {
+        let (_, index) = locate_tile(&self.metadata, lod, tile_x, tile_y)?;
+
+        let blob = self
+            .reader
+            .open_blob(index, self.verify)
+            .map_err(table_err)?;
+        read_blob_stream(blob, max_tile_record_size())
     }
 
     /// Describe tile `(tile_x, tile_y)` of level `lod`, reading only its
@@ -1223,6 +1270,7 @@ impl<R: Read + Seek> TileReader<R> {
         let length = self.reader.records()[index].length as usize;
         let mut prefix = [0u8; TILE_HEADER_SIZE];
         let prefix = &mut prefix[..length.min(TILE_HEADER_SIZE)];
+
         if length > 0 {
             self.reader
                 .open_blob(index, false)
@@ -1230,8 +1278,7 @@ impl<R: Read + Seek> TileReader<R> {
                 .read_exact(prefix)
                 .map_err(table_io_err)?;
         }
-        let side = self.metadata.stored_side;
-        inspect_tile_from_prefix(prefix, length, side, lod, tile_x, tile_y)
+        inspect_tile_from_prefix(prefix, length, &self.metadata, lod, tile_x, tile_y)
     }
 
     /// [`TileReader::inspect_tile`] for every tile of level `lod`, row-major.
@@ -1250,13 +1297,7 @@ impl<R: Read + Seek> TileReader<R> {
 impl<R: ReadAt> TileReader<R> {
     /// Positional variant of `read_tile`, usable concurrently through `&self`.
     pub fn read_tile_at(&self, lod: u8, tile_x: u32, tile_y: u32) -> Result<DecodedTile> {
-        let (_, index) = locate_tile(&self.metadata, lod, tile_x, tile_y)?;
-        let blob = self
-            .reader
-            .open_blob_at(index, self.verify)
-            .map_err(table_err)?;
-
-        let record = read_blob_stream(blob, max_tile_record_size())?;
+        let record = self.read_record_at(lod, tile_x, tile_y)?;
         match needed_parent(&self.metadata, &record, lod, tile_x, tile_y) {
             Some((px, py)) => {
                 // Each step goes one level up, so the chain ends.
@@ -1265,6 +1306,29 @@ impl<R: ReadAt> TileReader<R> {
             }
             None => decode_tile(&record, &self.metadata, lod, tile_x, tile_y),
         }
+    }
+
+    /// Positional variant of `read_tile_with_parent`, usable concurrently
+    /// through `&self`.
+    pub fn read_tile_with_parent_at(
+        &self,
+        lod: u8,
+        tile_x: u32,
+        tile_y: u32,
+        parent: &DecodedTile,
+    ) -> Result<DecodedTile> {
+        let record = self.read_record_at(lod, tile_x, tile_y)?;
+        decode_tile_with_parent(&record, &self.metadata, lod, tile_x, tile_y, parent)
+    }
+
+    /// Positional variant of `read_record`.
+    fn read_record_at(&self, lod: u8, tile_x: u32, tile_y: u32) -> Result<Vec<u8>> {
+        let (_, index) = locate_tile(&self.metadata, lod, tile_x, tile_y)?;
+        let blob = self
+            .reader
+            .open_blob_at(index, self.verify)
+            .map_err(table_err)?;
+        read_blob_stream(blob, max_tile_record_size())
     }
 
     /// Positional variant of `inspect_tile`, usable concurrently through `&self`.
@@ -1280,8 +1344,7 @@ impl<R: ReadAt> TileReader<R> {
                 .read_exact(prefix)
                 .map_err(table_io_err)?;
         }
-        let side = self.metadata.stored_side;
-        inspect_tile_from_prefix(prefix, length, side, lod, tile_x, tile_y)
+        inspect_tile_from_prefix(prefix, length, &self.metadata, lod, tile_x, tile_y)
     }
 
     /// Positional variant of `level_tiles`.
@@ -1307,7 +1370,7 @@ fn needed_parent(
     tile_y: u32,
 ) -> Option<(u32, u32)> {
     let flags = u16::from_le_bytes(*record.first_chunk::<2>()?);
-    if flags & FLAG_PARENT_RESIDUAL == 0 {
+    if !metadata.may_depend_on_parent(lod) || flags & FLAG_PARENT_RESIDUAL == 0 {
         return None;
     }
     metadata.parent(lod, tile_x, tile_y)
@@ -1572,6 +1635,7 @@ mod tests {
             min_height: 0.0,
             max_height: 0.0,
             lod_count: 1,
+            parent_depth: 0,
         }
     }
 
@@ -1681,7 +1745,8 @@ mod tests {
             assert!(read_metadata(&bad).is_err(), "lod_count {lod_count}");
         }
 
-        for i in 50..56 {
+        // Byte 50 is the parent depth, 0 here; the rest is reserved.
+        for i in 51..56 {
             let mut reserved = good.clone();
             reserved[i] = 1;
             assert!(read_metadata(&reserved).is_err(), "reserved byte {i}");

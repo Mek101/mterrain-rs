@@ -94,10 +94,9 @@ fn check(data: &[u8], table: &[u8], border: u8, accuracy: f32, depth: u8) -> Vec
         for ty in 0..level.count_y {
             for tx in 0..level.count_x {
                 let (mut lod, mut x, mut y, mut chain) = (level.lod, tx, ty, 0u32);
-                while reader.inspect_tile(lod, x, y).unwrap().parent_dependent {
-                    (x, y) = meta
-                        .parent(lod, x, y)
-                        .expect("the top level is independent");
+                while let Some(parent) = reader.inspect_tile(lod, x, y).unwrap().parent_dependency {
+                    assert_eq!(meta.parent(lod, x, y), Some(parent));
+                    (x, y) = parent;
                     lod += 1;
                     chain += 1;
                 }
@@ -187,9 +186,10 @@ fn lossless_and_unreachable_threshold_stay_independent() {
         parent_min_savings: usize::MAX,
         ..options(2, 0.5, u8::MAX)
     };
+    // Only the metadata blob records that dependencies were allowed.
     assert_eq!(
-        blobs(&build(&data, threshold)),
-        blobs(&build(&data, options(2, 0.5, 0)))
+        blobs(&build(&data, threshold))[1..],
+        blobs(&build(&data, options(2, 0.5, 0)))[1..]
     );
 }
 
@@ -208,11 +208,92 @@ fn only_dependent_tiles_skip_flatten() {
     let mut reader = open(&table);
     for lod in 0..reader.metadata().lod_count {
         for info in reader.level_tiles(lod).unwrap() {
-            if info.parent_dependent {
+            if info.parent_dependency.is_some() {
                 assert_eq!(info.encoding, TileEncoding::Qtq);
             }
         }
     }
+}
+
+/// A consumer with a tile cache: every level is decoded from the parents it
+/// already holds, through both reader styles.
+#[test]
+fn metadata_tells_which_levels_may_depend() {
+    let data = terrain();
+
+    for depth in [0u8, 1, 2, u8::MAX] {
+        let table = build(&data, options(2, 0.5, depth));
+        let mut reader = open(&table);
+        let meta = *reader.metadata();
+        assert_eq!(meta.parent_depth, depth);
+
+        for lod in 0..meta.lod_count {
+            let below_top = lod + 1 < meta.lod_count;
+            let expected = below_top && u16::from(lod) % (u16::from(depth) + 1) != u16::from(depth);
+            assert_eq!(
+                meta.may_depend_on_parent(lod),
+                expected,
+                "depth {depth} lod {lod}"
+            );
+
+            // Passing the parent without checking the tile always works.
+            for info in reader.level_tiles(lod).unwrap() {
+                assert!(expected || info.parent_dependency.is_none());
+                if let Some((px, py)) = meta.parent(lod, info.tile_x, info.tile_y) {
+                    let parent = reader.read_tile(lod + 1, px, py).unwrap();
+                    let with = reader
+                        .read_tile_with_parent(lod, info.tile_x, info.tile_y, &parent)
+                        .unwrap();
+                    let without = reader.read_tile(lod, info.tile_x, info.tile_y).unwrap();
+                    assert_eq!(with.pixels, without.pixels);
+                }
+            }
+        }
+    }
+
+    let lossless = build(&data, options(2, 0.0, u8::MAX));
+    assert_eq!(open(&lossless).metadata().parent_depth, 0);
+}
+
+#[test]
+fn decoding_from_a_tile_cache() {
+    let data = terrain();
+    let table = build(&data, options(2, 0.5, u8::MAX));
+    let mut reader = open(&table);
+    let meta = *reader.metadata();
+
+    let mut cache: HashMap<(u8, u32, u32), DecodedTile> = HashMap::new();
+    let mut dependent = 0;
+    for lod in (0..meta.lod_count).rev() {
+        for info in reader.level_tiles(lod).unwrap() {
+            let (tx, ty) = (info.tile_x, info.tile_y);
+
+            let tile = match info.parent_dependency {
+                Some((px, py)) => {
+                    dependent += 1;
+                    let parent = &cache[&(lod + 1, px, py)];
+                    let tile = reader.read_tile_with_parent(lod, tx, ty, parent).unwrap();
+                    let at = reader
+                        .read_tile_with_parent_at(lod, tx, ty, parent)
+                        .unwrap();
+                    assert_eq!(at.pixels, tile.pixels);
+                    tile
+                }
+                None => reader.read_tile(lod, tx, ty).unwrap(),
+            };
+            assert_eq!(tile.pixels, reader.read_tile(lod, tx, ty).unwrap().pixels);
+            cache.insert((lod, tx, ty), tile);
+        }
+    }
+    assert!(dependent > 0);
+
+    // A tile that is not the parent is rejected; an independent tile ignores it.
+    let (tx, ty) = dependent_tile(&table);
+    let wrong = &cache[&(1, 1 - tx / 2, ty / 2)];
+    assert!(reader.read_tile_with_parent(0, tx, ty, wrong).is_err());
+
+    let top = meta.lod_count - 1;
+    assert!(reader.read_tile_with_parent(top, 0, 0, wrong).is_ok());
 }
 
 /// The first dependent level-0 tile of `table`.
@@ -221,7 +302,7 @@ fn dependent_tile(table: &[u8]) -> (u32, u32) {
         .level_tiles(0)
         .unwrap()
         .iter()
-        .find(|t| t.parent_dependent)
+        .find(|t| t.parent_dependency.is_some())
         .map(|t| (t.tile_x, t.tile_y))
         .expect("a dependent tile")
 }
@@ -294,7 +375,7 @@ fn a_dependent_tile_can_be_a_parent() {
         .level_tiles(1)
         .unwrap()
         .iter()
-        .find(|t| t.parent_dependent)
+        .find(|t| t.parent_dependency.is_some())
         .map(|t| (t.tile_x, t.tile_y))
         .expect("a dependent level-1 tile");
     let index = meta.blob_index(1, tx, ty).unwrap();

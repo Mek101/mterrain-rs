@@ -56,6 +56,10 @@ pub struct Metadata {
     /// Number of stored levels: levels `0..lod_count`, contiguous. At most
     /// [`Metadata::max_lod_count`].
     pub lod_count: u8,
+    /// Longest chain of tiles that depend on their parent, as written with
+    /// [`crate::TileOptions::parent_depth`]; 0 if every tile is independent.
+    /// Ask [`Metadata::may_depend_on_parent`] about a level.
+    pub parent_depth: u8,
 }
 
 /// Geometry of one stored LOD level.
@@ -97,6 +101,13 @@ impl LevelInfo {
     pub fn tile_count(&self) -> usize {
         (self.count_x as usize).saturating_mul(self.count_y as usize)
     }
+}
+
+/// Whether a parent chain limit of `depth` lets level `lod` depend on the
+/// level above it.
+pub(crate) fn depth_allows_dependency(depth: u8, lod: u8) -> bool {
+    let period = u16::from(depth) + 1;
+    u16::from(lod) % period != u16::from(depth)
 }
 
 /// Level-0 tiles needed along an axis of `extent` samples. A tile's mesh
@@ -156,11 +167,13 @@ impl Metadata {
         if lod >= self.lod_count {
             return None;
         }
+
         self.levels().nth(lod as usize)
     }
 
     fn level_shape(self, lod: u8, first_blob: usize) -> LevelInfo {
         let (count_x, count_y) = self.level_counts(lod);
+
         LevelInfo {
             lod,
             factor: 1u32 << lod,
@@ -213,6 +226,7 @@ impl Metadata {
         } else {
             (0, 0)
         };
+
         // Check validity before doubling: an out-of-range `tx` could
         // overflow. In range, `tx < ceil(count / 2^lod)` keeps `2 * tx + 1`
         // within u32.
@@ -223,6 +237,19 @@ impl Metadata {
             let (x, y) = (2 * tx + (q & 1), 2 * ty + (q >> 1));
             (x < cx && y < cy).then_some((x, y))
         })
+    }
+
+    /// Whether tiles of level `lod` may need their parent tile, of level
+    /// `lod + 1`, to be decoded. Answered without reading the table.
+    ///
+    /// `false` is definite: no tile of the level needs a parent. `true` means
+    /// that each tile may or may not; [`crate::TileInspect::parent_dependency`]
+    /// tells for one tile. A consumer holding the parent can skip that check
+    /// and pass it to [`crate::TileReader::read_tile_with_parent`], which
+    /// ignores it for an independent tile.
+    pub fn may_depend_on_parent(self, lod: u8) -> bool {
+        u16::from(lod) + 1 < u16::from(self.lod_count)
+            && depth_allows_dependency(self.parent_depth, lod)
     }
 
     /// Exact byte length of the bounds blob.
@@ -252,7 +279,8 @@ pub fn write_metadata(metadata: &Metadata) -> Result<Vec<u8>> {
     out[41] = LOD_FILTER_TENT;
     write_f32(&mut out, 42, metadata.min_height);
     write_f32(&mut out, 46, metadata.max_height);
-    // Bytes 50..56 are reserved and left zero.
+    out[50] = metadata.parent_depth;
+    // Bytes 51..56 are reserved and left zero.
     Ok(out)
 }
 
@@ -293,7 +321,7 @@ pub fn read_metadata(data: &[u8]) -> Result<Metadata> {
             data[41]
         )));
     }
-    if data[50..METADATA_SIZE].iter().any(|&b| b != 0) {
+    if data[51..METADATA_SIZE].iter().any(|&b| b != 0) {
         return Err(Error::BadMetadata(
             "reserved metadata bytes must be 0".into(),
         ));
@@ -312,6 +340,7 @@ pub fn read_metadata(data: &[u8]) -> Result<Metadata> {
         min_height: read_f32(data, 42),
         max_height: read_f32(data, 46),
         lod_count: data[40],
+        parent_depth: data[50],
     };
     validate(&metadata)?;
     Ok(metadata)

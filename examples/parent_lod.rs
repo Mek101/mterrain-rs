@@ -78,6 +78,7 @@ fn run(grid: &Grid, options: TileOptions) -> AnyResult<Report> {
     if meta.lod_count < 2 {
         return Err("the grid needs more than one tile".into());
     }
+
     let tile =
         |lod, tx, ty| geometry.resample_tile(&grid.data, grid.width, grid.height, tx, ty, lod);
 
@@ -87,6 +88,7 @@ fn run(grid: &Grid, options: TileOptions) -> AnyResult<Report> {
     for lod in (0..meta.lod_count).rev() {
         let (count_x, count_y) = meta.level_counts(lod);
         let mut decoded = HashMap::new();
+
         for ty in 0..count_y {
             for tx in 0..count_x {
                 let samples = tile(lod, tx, ty)?;
@@ -102,6 +104,7 @@ fn run(grid: &Grid, options: TileOptions) -> AnyResult<Report> {
                 writer.add_tile_at(lod, tx, ty, encoded)?;
             }
         }
+
         parents = decoded;
     }
 
@@ -115,10 +118,11 @@ fn run(grid: &Grid, options: TileOptions) -> AnyResult<Report> {
         decode: Duration::ZERO,
         max_error: 0.0,
     };
+
     for lod in 0..meta.lod_count {
         for info in reader.level_tiles(lod)? {
             report.bytes[usize::from(lod)] += info.stored_bytes;
-            report.dependent += usize::from(info.parent_dependent);
+            report.dependent += usize::from(info.parent_dependency.is_some());
             report.with_parent += usize::from(lod + 1 < meta.lod_count);
 
             // A cold read: a dependent tile reads and decodes its ancestors too.
@@ -143,6 +147,7 @@ fn main() -> AnyResult<()> {
         "{:>8} {:>5} {:>11} {:>8} {:>10} {:>10} {:>10} {:>9}  bytes per level, 0 first",
         "accuracy", "depth", "total B", "saved", "dependent", "encode ms", "decode ms", "max err"
     );
+
     for accuracy in ACCURACIES {
         let mut baseline = 0;
         for parent_depth in DEPTHS {
@@ -154,15 +159,19 @@ fn main() -> AnyResult<()> {
                     ..TileOptions::default()
                 },
             )?;
+
             let total: u64 = report.bytes.iter().sum();
             if parent_depth == 0 {
                 baseline = total;
             }
+
             let depth = match parent_depth {
                 u8::MAX => "max".to_string(),
                 d => d.to_string(),
             };
+
             let levels: Vec<String> = report.bytes.iter().map(u64::to_string).collect();
+
             println!(
                 "{:>8} {:>5} {:>11} {:>7.2}% {:>9.1}% {:>10.1} {:>10.1} {:>9.4}  {}",
                 accuracy,
