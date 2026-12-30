@@ -29,6 +29,7 @@ mod parent;
 mod qtq;
 mod tiles;
 
+pub use blob_table::ReadAt;
 pub use bounds::{NodeBounds, decode_bounds};
 pub use decode::{DEFAULT_MAX_OUTPUT_BYTES, DecodeOptions, DecodedImage, decode};
 pub use encode::{EncodeOptions, encode, encode_heightmap, encode_heightmap_f32};
