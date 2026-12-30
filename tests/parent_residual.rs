@@ -1,10 +1,11 @@
 //! Parent-residual tiles through the public API.
 
+use std::collections::HashMap;
 use std::io::Cursor;
 
 use mterrain_rs::{
-    DecodedTile, EncodedTile, Error, FileCompress, ParentTile, TileEncoding, TileGeometry,
-    TileOptions, TileReader, TileWriter, decode_tile, decode_tile_with_parent,
+    DecodedTile, Error, FileCompress, ParentTile, TileEncoding, TileGeometry, TileOptions,
+    TileReader, TileWriter, decode_tile, decode_tile_with_parent,
 };
 
 const SIZE: u32 = 225;
@@ -24,42 +25,46 @@ fn terrain() -> Vec<u8> {
         .collect()
 }
 
-fn options(border: u8, accuracy: f32, parent_residual: bool) -> TileOptions {
+fn options(border: u8, accuracy: f32, parent_depth: u8) -> TileOptions {
     TileOptions {
-        stored_side: 64,
+        stored_side: 32,
         border,
         accuracy,
-        lod_count: Some(2),
-        parent_residual,
+        parent_depth,
         ..TileOptions::default()
     }
 }
 
-/// Build a two-level table; children go through `encode_child_bytes`.
+/// Build a full pyramid, coarsest level first; tiles with a parent go through
+/// `encode_child_bytes`.
 fn build(data: &[u8], options: TileOptions) -> Vec<u8> {
     let geometry = TileGeometry::new(options.stored_side, options.border);
     let mut writer = TileWriter::new(Cursor::new(Vec::new()), SIZE, SIZE, options).unwrap();
     let mut encoder = writer.encoder().unwrap();
     let meta = *writer.metadata();
-    let tile = |lod, tx, ty| {
-        geometry
-            .resample_tile(data, SIZE, SIZE, tx, ty, lod)
-            .unwrap()
-    };
+    assert!(meta.lod_count >= 4);
 
-    let (px_count, py_count) = meta.level_counts(1);
-    for py in 0..py_count {
-        for px in 0..px_count {
-            let encoded = encoder.encode_bytes(&tile(1, px, py)).unwrap();
-            let parent = encoder.decode_parent(&encoded).unwrap();
-            for (tx, ty) in meta.children(1, px, py) {
-                let child = encoder
-                    .encode_child_bytes(&tile(0, tx, ty), tx, ty, &parent)
+    let mut parents: HashMap<(u32, u32), ParentTile> = HashMap::new();
+    for lod in (0..meta.lod_count).rev() {
+        let level = meta.level(lod).unwrap();
+        let mut decoded = HashMap::new();
+        for ty in 0..level.count_y {
+            for tx in 0..level.count_x {
+                let tile = geometry
+                    .resample_tile(data, SIZE, SIZE, tx, ty, lod)
                     .unwrap();
-                writer.add_tile_at(0, tx, ty, child).unwrap();
+                let encoded = match parents.get(&(tx / 2, ty / 2)) {
+                    Some(parent) => encoder.encode_child_bytes(&tile, lod, tx, ty, parent),
+                    None => encoder.encode_bytes(&tile),
+                }
+                .unwrap();
+                if lod > 0 {
+                    decoded.insert((tx, ty), encoder.decode_parent(&encoded).unwrap());
+                }
+                writer.add_tile_at(lod, tx, ty, encoded).unwrap();
             }
-            writer.add_tile_at(1, px, py, encoded).unwrap();
         }
+        parents = decoded;
     }
     writer.finish().unwrap().into_inner()
 }
@@ -76,19 +81,32 @@ fn blobs(table: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Every decoded sample is within `accuracy` of its source; returns the number
-/// of dependent tiles.
-fn check(data: &[u8], table: &[u8], border: u8, accuracy: f32) -> usize {
-    let geometry = TileGeometry::new(64, border);
+/// Every decoded sample is within `accuracy` of its source, and no chain of
+/// dependent tiles is longer than `depth`. Returns the number of dependent
+/// tiles of each level.
+fn check(data: &[u8], table: &[u8], border: u8, accuracy: f32, depth: u8) -> Vec<usize> {
+    let geometry = TileGeometry::new(32, border);
     let mut reader = open(table);
     let meta = *reader.metadata();
-    let mut dependent = 0;
+    let mut dependent = Vec::new();
     for level in meta.levels() {
+        dependent.push(0);
         for ty in 0..level.count_y {
             for tx in 0..level.count_x {
-                let info = reader.inspect_tile(level.lod, tx, ty).unwrap();
-                assert!(level.lod == 0 || !info.parent_dependent);
-                dependent += usize::from(info.parent_dependent);
+                let (mut lod, mut x, mut y, mut chain) = (level.lod, tx, ty, 0u32);
+                while reader.inspect_tile(lod, x, y).unwrap().parent_dependent {
+                    (x, y) = meta
+                        .parent(lod, x, y)
+                        .expect("the top level is independent");
+                    lod += 1;
+                    chain += 1;
+                }
+                assert!(
+                    chain <= u32::from(depth),
+                    "chain of {chain} at {}",
+                    level.lod
+                );
+                dependent[usize::from(level.lod)] += usize::from(chain > 0);
 
                 let source = geometry
                     .resample_tile(data, SIZE, SIZE, tx, ty, level.lod)
@@ -112,21 +130,35 @@ fn check(data: &[u8], table: &[u8], border: u8, accuracy: f32) -> usize {
 #[test]
 fn roundtrip_stays_within_accuracy() {
     let data = terrain();
-    let mut dependent = 0;
-    for border in [2u8, 4, 8] {
-        for accuracy in [0.02f32, 0.05, 0.5] {
-            let table = build(&data, options(border, accuracy, true));
-            dependent += check(&data, &table, border, accuracy);
+    for depth in [1u8, 2, u8::MAX] {
+        let mut total: Vec<usize> = Vec::new();
+        for border in [2u8, 8] {
+            for accuracy in [0.02f32, 0.05, 0.5] {
+                let table = build(&data, options(border, accuracy, depth));
+                let dependent = check(&data, &table, border, accuracy, depth);
+                total.resize(total.len().max(dependent.len()), 0);
+                for (sum, n) in total.iter_mut().zip(&dependent) {
+                    *sum += n;
+                }
+            }
+        }
+        assert!(total[0] > 0, "depth {depth}: level 0 never used its parent");
+        for (lod, n) in total.iter().enumerate() {
+            if lod % (usize::from(depth) + 1) == usize::from(depth) {
+                assert_eq!(*n, 0, "depth {depth}: level {lod} must be independent");
+            }
+        }
+        if depth > 1 {
+            assert!(total[1] > 0, "depth {depth}: level 1 never used its parent");
         }
     }
-    assert!(dependent > 0, "no tile used the parent");
 }
 
 #[test]
-fn disabled_knob_matches_independent_encoding() {
+fn zero_depth_matches_independent_encoding() {
     let data = terrain();
-    let geometry = TileGeometry::new(64, 2);
-    let options = options(2, 0.5, false);
+    let geometry = TileGeometry::new(32, 2);
+    let options = options(2, 0.5, 0);
     let mut writer = TileWriter::new(Cursor::new(Vec::new()), SIZE, SIZE, options.clone()).unwrap();
     let mut encoder = writer.encoder().unwrap();
     for level in writer.metadata().levels() {
@@ -147,23 +179,24 @@ fn disabled_knob_matches_independent_encoding() {
 #[test]
 fn lossless_and_unreachable_threshold_stay_independent() {
     let data = terrain();
-    let lossless = build(&data, options(2, 0.0, true));
-    assert_eq!(check(&data, &lossless, 2, 0.0), 0);
+    let lossless = build(&data, options(2, 0.0, u8::MAX));
+    let dependent = check(&data, &lossless, 2, 0.0, 0);
+    assert!(dependent.iter().all(|&n| n == 0));
 
     let threshold = TileOptions {
         parent_min_savings: usize::MAX,
-        ..options(2, 0.5, true)
+        ..options(2, 0.5, u8::MAX)
     };
     assert_eq!(
         blobs(&build(&data, threshold)),
-        blobs(&build(&data, options(2, 0.5, false)))
+        blobs(&build(&data, options(2, 0.5, 0)))
     );
 }
 
 #[test]
 fn only_dependent_tiles_skip_flatten() {
     let data = terrain();
-    let independent = build(&data, options(2, 0.5, false));
+    let independent = build(&data, options(2, 0.5, 0));
     let flattened = open(&independent)
         .level_tiles(0)
         .unwrap()
@@ -171,12 +204,13 @@ fn only_dependent_tiles_skip_flatten() {
         .any(|t| t.encoding == TileEncoding::QtqFlatten);
     assert!(flattened, "the terrain should trigger FLATTEN");
 
-    for info in open(&build(&data, options(2, 0.5, true)))
-        .level_tiles(0)
-        .unwrap()
-    {
-        if info.parent_dependent {
-            assert_eq!(info.encoding, TileEncoding::Qtq);
+    let table = build(&data, options(2, 0.5, u8::MAX));
+    let mut reader = open(&table);
+    for lod in 0..reader.metadata().lod_count {
+        for info in reader.level_tiles(lod).unwrap() {
+            if info.parent_dependent {
+                assert_eq!(info.encoding, TileEncoding::Qtq);
+            }
         }
     }
 }
@@ -202,7 +236,7 @@ fn record(table: &[u8], tx: u32, ty: u32) -> Vec<u8> {
 #[test]
 fn decoding_checks_the_parent() {
     let data = terrain();
-    let table = build(&data, options(2, 0.5, true));
+    let table = build(&data, options(2, 0.5, u8::MAX));
     let (tx, ty) = dependent_tile(&table);
     let mut reader = open(&table);
     let meta = *reader.metadata();
@@ -222,7 +256,7 @@ fn corrupt_records_are_rejected_without_panicking() {
     let data = terrain();
     let raw = TileOptions {
         file_compress: FileCompress::None,
-        ..options(2, 0.5, true)
+        ..options(2, 0.5, u8::MAX)
     };
     let table = build(&data, raw);
     let (tx, ty) = dependent_tile(&table);
@@ -250,50 +284,56 @@ fn corrupt_records_are_rejected_without_panicking() {
 }
 
 #[test]
+fn a_dependent_tile_can_be_a_parent() {
+    let data = terrain();
+    let table = build(&data, options(2, 0.5, u8::MAX));
+    let mut reader = open(&table);
+    let meta = *reader.metadata();
+    // A tile above level 0 that depends on its own parent.
+    let (tx, ty) = reader
+        .level_tiles(1)
+        .unwrap()
+        .iter()
+        .find(|t| t.parent_dependent)
+        .map(|t| (t.tile_x, t.tile_y))
+        .expect("a dependent level-1 tile");
+    let index = meta.blob_index(1, tx, ty).unwrap();
+    let bytes = blobs(&table).swap_remove(index);
+    let parent = reader.read_tile(2, tx / 2, ty / 2).unwrap();
+    let decoded = decode_tile_with_parent(&bytes, &meta, 1, tx, ty, &parent).unwrap();
+    assert_eq!(decoded.pixels, reader.read_tile(1, tx, ty).unwrap().pixels);
+}
+
+#[test]
 fn writer_rejects_misused_dependent_tiles() {
     let data = terrain();
-    let geometry = TileGeometry::new(64, 2);
+    let geometry = TileGeometry::new(32, 2);
     let tile = |lod, tx, ty| {
         geometry
             .resample_tile(&data, SIZE, SIZE, tx, ty, lod)
             .unwrap()
     };
-    let new_writer = |residual| {
-        TileWriter::new(
-            Cursor::new(Vec::new()),
-            SIZE,
-            SIZE,
-            options(2, 0.5, residual),
-        )
-        .unwrap()
+    let new_writer = |depth| {
+        TileWriter::new(Cursor::new(Vec::new()), SIZE, SIZE, options(2, 0.5, depth)).unwrap()
     };
 
-    let mut writer = new_writer(true);
+    let mut writer = new_writer(1);
     let meta = *writer.metadata();
     let mut encoder = writer.encoder().unwrap();
     // A child that uses its parent.
-    let (tx, ty, parent, child): (u32, u32, ParentTile, EncodedTile) = {
-        let (tx, ty) = dependent_tile(&build(&data, options(2, 0.5, true)));
-        let encoded = encoder.encode_bytes(&tile(1, tx / 2, ty / 2)).unwrap();
-        let parent = encoder.decode_parent(&encoded).unwrap();
-        let child = encoder
-            .encode_child_bytes(&tile(0, tx, ty), tx, ty, &parent)
-            .unwrap();
-        (tx, ty, parent, child)
-    };
-    assert!(encoder.decode_parent(&child).is_err());
+    let (tx, ty) = dependent_tile(&build(&data, options(2, 0.5, 1)));
+    let encoded = encoder.encode_bytes(&tile(1, tx / 2, ty / 2)).unwrap();
+    let parent = encoder.decode_parent(&encoded).unwrap();
+    let child = encoder
+        .encode_child_bytes(&tile(0, tx, ty), 0, tx, ty, &parent)
+        .unwrap();
     assert!(
         writer
             .add_tile_at(1, tx / 2, ty / 2, child.clone())
             .is_err()
     );
     assert!(writer.add_tile_at(0, tx ^ 1, ty, child.clone()).is_err());
-    assert!(
-        new_writer(false)
-            .add_tile_at(0, tx, ty, child.clone())
-            .is_err()
-    );
-    drop(parent);
+    assert!(new_writer(0).add_tile_at(0, tx, ty, child.clone()).is_err());
 
     // Store a different parent than the one the child was encoded against.
     writer.add_tile_at(0, tx, ty, child).unwrap();

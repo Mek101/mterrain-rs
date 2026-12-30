@@ -1,9 +1,10 @@
-//! The prediction a level-0 tile's Parent leaves are corrections to: the
-//! decoded level-1 parent tile, bilinearly upsampled onto the child's samples.
+//! The prediction a child tile leaves are corrections relative to the decoded
+//! parent tile, bilinearly upsampled onto the child's samples.
 //! Encoder and decoder must compute it identically.
 
-/// Predict all `stored * stored` samples of level-0 tile `(tile_x, tile_y)`
-/// from `parent`, the samples of level-1 tile `(tile_x / 2, tile_y / 2)`.
+/// Predict all `stored * stored` samples of tile `(tile_x, tile_y)` of some
+/// level from `parent`, the samples of tile `(tile_x / 2, tile_y / 2)` one
+/// level up.
 ///
 /// Child vertex `u` of the parent's local grid, in half-steps, is
 /// `(tile_x % 2) * logical + x + border / 2`: even values sit on a parent
@@ -20,6 +21,7 @@ pub(crate) fn predict(
     let halo = usize::from(border / 2);
     let origin_x = (tile_x & 1) as usize * logical + halo;
     let origin_y = (tile_y & 1) as usize * logical + halo;
+
     let at = |i: usize, j: usize| {
         if i < stored && j < stored {
             parent[j * stored + i]
@@ -31,11 +33,15 @@ pub(crate) fn predict(
     let mut out = Vec::with_capacity(stored * stored);
     for y in 0..stored {
         let v = origin_y + y;
-        let (j, odd_y) = (v / 2, v % 2 == 1);
+        let j = v / 2;
+        let is_odd_y = v % 2 == 1;
+
         for x in 0..stored {
             let u = origin_x + x;
-            let (i, odd_x) = (u / 2, u % 2 == 1);
-            out.push(match (odd_x, odd_y) {
+            let i = u / 2;
+            let is_odd_x = u % 2 == 1;
+
+            out.push(match (is_odd_x, is_odd_y) {
                 (false, false) => at(i, j),
                 (true, false) => (at(i, j) + at(i + 1, j)) * 0.5,
                 (false, true) => (at(i, j) + at(i, j + 1)) * 0.5,
@@ -43,6 +49,7 @@ pub(crate) fn predict(
             });
         }
     }
+
     out
 }
 
