@@ -9,6 +9,9 @@
 //!   `lod` order and row-major within a level. A tile record is a 14-byte
 //!   clear header followed by the optionally Zstd-compressed body. A null
 //!   tile (no mesh) is a zero-length blob with `(NaN, NaN)` node bounds.
+//! - blob N + 1: the rivers record, always present; a zero-length blob when
+//!   the table holds no rivers (see [`crate::Rivers`] and
+//!   [`TileReader::read_rivers`]).
 //!
 //! With [`TileOptions::parent_depth`] above zero, a record below the top level
 //! may carry the parent-residual flag: some of its QTQ leaves then store
@@ -27,15 +30,16 @@ use blob_table::ReadAt;
 use crate::bounds::{self, BoundsBuilder, NodeBounds, TileStats};
 use crate::compress;
 use crate::format::{
-    BOUNDS_BLOB, DEFAULT_ZSTD_LEVEL, FIRST_TILE_BLOB, FLAG_COMPRESSION_QTQ, FLAG_COMPRESSION_ZSTD,
-    FLAG_FLATTEN_OLS, FLAG_PARENT_RESIDUAL, FLATTEN_SECTION_HEADER_SIZE, FLATTEN_SECTION_WIDTH,
-    FileCompress, MAX_TILE_SIZE, METADATA_BLOB, METADATA_SIZE, MIN_BLOCK_SIZE, MIN_TILE_SIZE,
-    QTQ_HEADER_SIZE, TILE_HEADER_SIZE,
+    BOUNDS_BLOB, DEFAULT_ZSTD_LEVEL, FLAG_COMPRESSION_QTQ, FLAG_COMPRESSION_ZSTD, FLAG_FLATTEN_OLS,
+    FLAG_PARENT_RESIDUAL, FLATTEN_SECTION_HEADER_SIZE, FLATTEN_SECTION_WIDTH, FileCompress,
+    MAX_TILE_SIZE, METADATA_BLOB, METADATA_SIZE, MIN_BLOCK_SIZE, MIN_TILE_SIZE, QTQ_HEADER_SIZE,
+    TILE_HEADER_SIZE,
 };
 use crate::heightmap;
 use crate::metadata::{self, LevelInfo, Metadata, depth_allows_dependency};
 use crate::parent;
 use crate::qtq;
+use crate::rivers::{self, Rivers};
 use crate::{Error, Result};
 
 const KNOWN_TILE_FLAGS: u16 =
@@ -592,6 +596,9 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
     /// Writes the metadata blob and returns a writer that must be fed exactly
     /// `metadata().all_tile_count()` full tiles: every tile of each of the
     /// `metadata().lod_count` levels, each one exactly once.
+    ///
+    /// The table always ends with a rivers record: an empty one unless
+    /// [`TileWriter::add_rivers`] stores a set.
     pub fn new(dst: W, width: u32, height: u32, options: TileOptions) -> Result<Self> {
         validate_options(&options)?;
         if width == 0 || height == 0 {
@@ -626,7 +633,7 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         let tile_count = metadata.all_tile_count();
         let total = u32::try_from(tile_count)
             .map_err(|_| Error::InvalidArgument("too many tiles".into()))?;
-        let record_count = u32::try_from(FIRST_TILE_BLOB + tile_count)
+        let record_count = u32::try_from(metadata.record_count())
             .map_err(|_| Error::InvalidArgument("too many table records".into()))?;
         // The metadata blob is written in `finish`, once the whole-map height
         // range is known.
@@ -748,6 +755,39 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
         Ok(())
     }
 
+    /// Store `rivers` in the trailing rivers record. At most once per table,
+    /// before [`TileWriter::finish`]; a table that never calls this stores an
+    /// empty rivers record.
+    ///
+    /// Every point must lie inside the map: `0 <= x <= grid_width`,
+    /// `0 <= y <= grid_height` in level-0 sample coordinates.
+    pub fn add_rivers(&mut self, rivers: &Rivers) -> Result<()> {
+        let blob = self.metadata.rivers_blob();
+        if self.writer.has_blob_at(blob) {
+            return Err(Error::WriterState(
+                "rivers have already been written".into(),
+            ));
+        }
+        rivers.validate()?;
+        let (max_x, max_y) = (
+            self.metadata.grid_width as f32,
+            self.metadata.grid_height as f32,
+        );
+        for (r, river) in rivers.rivers.iter().enumerate() {
+            for (i, p) in river.points.iter().enumerate() {
+                if !(0.0..=max_x).contains(&p.x) || !(0.0..=max_y).contains(&p.y) {
+                    return Err(Error::BadRivers(format!(
+                        "river {r} point {i} ({}, {}) is outside the {}x{} grid",
+                        p.x, p.y, self.metadata.grid_width, self.metadata.grid_height
+                    )));
+                }
+            }
+        }
+        let record = rivers::encode_rivers(rivers, self.options.file_compress)?;
+        self.writer.add_blob_at(blob, &record).map_err(table_err)?;
+        Ok(())
+    }
+
     /// Resolve a tile's blob-table slot and reject a tile already written.
     fn get_writable_blob(&self, lod: u8, tile_x: u32, tile_y: u32) -> Result<usize> {
         let blob = self.tile_blob(lod, tile_x, tile_y)?;
@@ -774,11 +814,20 @@ impl<W: std::io::Write + Seek> TileWriter<W> {
 
     /// Write the node bounds, finalize the table index and return the sink.
     pub fn finish(mut self) -> Result<W> {
-        // Only tiles are in; the metadata and bounds slots are still empty.
+        // A table without rivers still stores an empty rivers record.
+        let rivers_blob = self.metadata.rivers_blob();
+        if !self.writer.has_blob_at(rivers_blob) {
+            self.writer
+                .add_blob_at(rivers_blob, &[])
+                .map_err(table_err)?;
+        }
+        // Tiles and the rivers record are in; the metadata and bounds slots
+        // are still empty.
         let written = self.writer.written();
-        if written != self.total {
+        if written != self.total + 1 {
             return Err(Error::WriterState(format!(
-                "finish called after {written} of {} tiles",
+                "finish called after {} of {} tiles",
+                written - 1,
                 self.total
             )));
         }
@@ -1174,7 +1223,7 @@ impl<R: Read + Seek> TileReader<R> {
 
         let metadata_bytes = reader.read_blob(METADATA_BLOB, true).map_err(table_err)?;
         let metadata = metadata::read_metadata(&metadata_bytes)?;
-        let expected = FIRST_TILE_BLOB + metadata.all_tile_count();
+        let expected = metadata.record_count();
         if reader.len() != expected {
             return Err(Error::BadMetadata(format!(
                 "expected {expected} table records, got {}",
@@ -1248,6 +1297,25 @@ impl<R: Read + Seek> TileReader<R> {
         decode_tile_with_parent(&record, &self.metadata, lod, tile_x, tile_y, parent)
     }
 
+    /// Read and decode the trailing rivers record. Empty [`Rivers`] when the
+    /// record is empty (see [`TileReader::has_rivers`]).
+    pub fn read_rivers(&mut self) -> Result<Rivers> {
+        let (index, verify) = (self.metadata.rivers_blob(), self.verify);
+        let blob = self.reader.read_blob(index, verify).map_err(table_err)?;
+        rivers::decode_rivers(&blob)
+    }
+
+    /// Whether the table stores any rivers, answered from the blob-table index
+    /// without reading the rivers record.
+    pub fn has_rivers(&self) -> bool {
+        self.reader
+            .records()
+            .get(self.metadata.rivers_blob())
+            .map(|r| r.length)
+            .unwrap_or(0)
+            > 0
+    }
+
     /// The stored bytes of a tile.
     fn read_record(&mut self, lod: u8, tile_x: u32, tile_y: u32) -> Result<Vec<u8>> {
         let (_, index) = locate_tile(&self.metadata, lod, tile_x, tile_y)?;
@@ -1319,6 +1387,16 @@ impl<R: ReadAt> TileReader<R> {
     ) -> Result<DecodedTile> {
         let record = self.read_record_at(lod, tile_x, tile_y)?;
         decode_tile_with_parent(&record, &self.metadata, lod, tile_x, tile_y, parent)
+    }
+
+    /// Positional variant of [`TileReader::read_rivers`], usable concurrently
+    /// through `&self`.
+    pub fn read_rivers_at(&self) -> Result<Rivers> {
+        let blob = self
+            .reader
+            .read_blob_at(self.metadata.rivers_blob(), self.verify)
+            .map_err(table_err)?;
+        rivers::decode_rivers(&blob)
     }
 
     /// Positional variant of `read_record`.
@@ -1417,9 +1495,10 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
-    use crate::format::MAX_LOD;
+    use crate::format::{FIRST_TILE_BLOB, MAX_LOD};
     use crate::lod::{TileGeometry, downsample, extract_tile};
     use crate::metadata::{read_metadata, write_metadata};
+    use crate::rivers::{River, RiverPoint};
 
     /// Encode little-endian f32 `data` and add it as a tile.
     fn add_bytes<W: std::io::Write + Seek>(
@@ -1711,7 +1790,7 @@ mod tests {
         let bytes = write_metadata(&m).unwrap();
         assert_eq!(bytes.len(), 56);
         assert_eq!(&bytes[0..4], &[0x4D, 0x54, 0x49, 0x4C]);
-        assert_eq!(bytes[4], 5); // metadata version
+        assert_eq!(bytes[4], 6); // metadata version
         assert_eq!(bytes[30], 1); // quadtree layout
         assert_eq!(bytes[31], 4); // border
         assert_eq!(bytes[40], 3); // lod_count
@@ -2344,7 +2423,7 @@ mod tests {
     fn golden_raw_tile_header_and_bounds() {
         let data = make_grid(14, 14);
         let blobs = table_blobs(&encode_table(&data, 14, 14, &opts_l0(16)));
-        assert_eq!(blobs.len(), 3);
+        assert_eq!(blobs.len(), 4);
         let record = &blobs[2];
         assert_eq!(record.len(), TILE_HEADER_SIZE + 16 * 16 * 4);
         assert_eq!(&record[0..2], &0u16.to_le_bytes());
@@ -2850,11 +2929,12 @@ mod tests {
     fn inspect_tile_rejects_bad_records() {
         let bad_flags = header_only_record(0x8000);
         for record in [&bad_flags[..], &[0u8; 5]] {
-            let mut writer = blob_table::Writer::new(Cursor::new(Vec::new()), 3).unwrap();
+            let mut writer = blob_table::Writer::new(Cursor::new(Vec::new()), 4).unwrap();
             let m = metadata((1, 1), (14, 14), 16, 2);
             writer.add_blob(&write_metadata(&m).unwrap()).unwrap();
             writer.add_blob(&[0u8; 8]).unwrap();
             writer.add_blob(record).unwrap();
+            writer.add_blob(&[]).unwrap(); // empty rivers record
             let table = writer.finish().unwrap().into_inner();
             let mut reader = TileReader::open(Cursor::new(table), true).unwrap();
             assert!(reader.inspect_tile(0, 0, 0).is_err());
@@ -2880,5 +2960,187 @@ mod tests {
         add_bytes(&mut writer, 0, 0, 1, &tile).unwrap();
         add_bytes(&mut writer, 0, 1, 1, &tile).unwrap();
         assert!(writer.finish().is_ok());
+    }
+
+    /// Two rivers with varying width and depth, inside a 14x14 grid.
+    fn rivers_sample() -> Rivers {
+        Rivers {
+            rivers: vec![
+                River {
+                    points: vec![
+                        RiverPoint {
+                            x: 1.5,
+                            y: 2.0,
+                            width: 3.0,
+                            depth: 0.25,
+                        },
+                        RiverPoint {
+                            x: 4.0,
+                            y: 6.5,
+                            width: 5.0,
+                            depth: 1.5,
+                        },
+                    ],
+                },
+                River {
+                    points: vec![
+                        RiverPoint {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 1.0,
+                            depth: 0.0,
+                        },
+                        RiverPoint {
+                            x: 2.0,
+                            y: 2.0,
+                            width: 2.0,
+                            depth: 0.5,
+                        },
+                        RiverPoint {
+                            x: 6.0,
+                            y: 3.0,
+                            width: 4.0,
+                            depth: 1.0,
+                        },
+                    ],
+                },
+            ],
+        }
+    }
+
+    /// A one-tile 14x14 table with `rivers` stored.
+    fn table_with_rivers(file_compress: FileCompress, rivers: &Rivers) -> Vec<u8> {
+        let opts = TileOptions {
+            file_compress,
+            ..opts_l0(16)
+        };
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 14, 14, opts).unwrap();
+        writer.add_rivers(rivers).unwrap();
+        add_bytes(&mut writer, 0, 0, 0, &vec![0u8; 16 * 16 * 4]).unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// A table holding `blobs` in order.
+    fn rebuild_table(blobs: &[Vec<u8>]) -> Vec<u8> {
+        let mut writer =
+            blob_table::Writer::new(Cursor::new(Vec::new()), blobs.len() as u32).unwrap();
+        for blob in blobs {
+            writer.add_blob(blob).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn rivers_roundtrip_through_the_table() {
+        for file_compress in [FileCompress::None, FileCompress::Zstd(DEFAULT_ZSTD_LEVEL)] {
+            let table = table_with_rivers(file_compress, &rivers_sample());
+            let blobs = table_blobs(&table);
+            assert_eq!(blobs.len(), 4);
+            assert!(!blobs[3].is_empty(), "rivers record must have a body");
+            // The header carries the river count.
+            assert_eq!(
+                u32::from_le_bytes([blobs[3][6], blobs[3][7], blobs[3][8], blobs[3][9]]),
+                2
+            );
+
+            let mut reader = TileReader::open(Cursor::new(table), true).unwrap();
+            assert!(reader.has_rivers());
+            assert_eq!(reader.read_rivers().unwrap(), rivers_sample());
+            assert_eq!(reader.read_rivers_at().unwrap(), rivers_sample());
+            // The tile still reads.
+            assert_eq!(reader.read_tile(0, 0, 0).unwrap().pixels.len(), 16 * 16 * 4);
+        }
+    }
+
+    #[test]
+    fn table_without_rivers_reads_back_empty_rivers() {
+        let table = encode_table(&make_grid(14, 14), 14, 14, &opts_l0(16));
+        let blobs = table_blobs(&table);
+        assert_eq!(blobs.len(), 4);
+        assert!(blobs[3].is_empty(), "rivers record must be empty");
+
+        let reader = TileReader::open(Cursor::new(table), true).unwrap();
+        assert!(!reader.has_rivers());
+        assert_eq!(reader.read_rivers_at().unwrap(), Rivers::default());
+    }
+
+    #[test]
+    fn add_rivers_validates_and_rejects_a_second_call() {
+        let mut writer = TileWriter::new(Cursor::new(Vec::new()), 14, 14, opts_l0(16)).unwrap();
+        let outside = Rivers {
+            rivers: vec![River {
+                points: vec![
+                    RiverPoint {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1.0,
+                        depth: 0.0,
+                    },
+                    RiverPoint {
+                        x: 14.5,
+                        y: 0.0,
+                        width: 1.0,
+                        depth: 0.0,
+                    },
+                ],
+            }],
+        };
+        assert!(matches!(
+            writer.add_rivers(&outside),
+            Err(Error::BadRivers(_))
+        ));
+        let invalid = Rivers {
+            rivers: vec![River {
+                points: vec![RiverPoint {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    depth: 0.0,
+                }],
+            }],
+        };
+        assert!(matches!(
+            writer.add_rivers(&invalid),
+            Err(Error::BadRivers(_))
+        ));
+
+        // The rejected calls left the record free.
+        writer.add_rivers(&rivers_sample()).unwrap();
+        assert!(matches!(
+            writer.add_rivers(&rivers_sample()),
+            Err(Error::WriterState(_))
+        ));
+        add_bytes(&mut writer, 0, 0, 0, &vec![0u8; 16 * 16 * 4]).unwrap();
+        let table = writer.finish().unwrap().into_inner();
+        let reader = TileReader::open(Cursor::new(table), true).unwrap();
+        assert_eq!(reader.read_rivers_at().unwrap(), rivers_sample());
+    }
+
+    #[test]
+    fn record_count_must_include_the_rivers_record() {
+        let blobs = table_blobs(&table_with_rivers(FileCompress::None, &rivers_sample()));
+
+        let missing = rebuild_table(&blobs[..blobs.len() - 1]);
+        assert!(matches!(
+            TileReader::open(Cursor::new(missing), true),
+            Err(Error::BadMetadata(_))
+        ));
+
+        let mut extra = blobs.clone();
+        extra.push(Vec::new());
+        let extra = rebuild_table(&extra);
+        assert!(matches!(
+            TileReader::open(Cursor::new(extra), true),
+            Err(Error::BadMetadata(_))
+        ));
+    }
+
+    #[test]
+    fn metadata_keeps_bytes_51_to_56_reserved() {
+        let m = lod_metadata();
+        let bytes = write_metadata(&m).unwrap();
+        assert!(bytes[51..56].iter().all(|&b| b == 0));
+        assert_eq!(m.rivers_blob(), FIRST_TILE_BLOB + m.all_tile_count());
+        assert_eq!(m.record_count(), FIRST_TILE_BLOB + m.all_tile_count() + 1);
     }
 }

@@ -27,6 +27,7 @@ mod lod;
 mod metadata;
 mod parent;
 mod qtq;
+mod rivers;
 mod tiles;
 
 pub use blob_table::ReadAt;
@@ -39,6 +40,7 @@ pub use format::{
 };
 pub use lod::{GridWindow, TileGeometry, downsample, extract_tile};
 pub use metadata::{LevelInfo, Metadata, read_metadata, write_metadata};
+pub use rivers::{River, RiverPoint, Rivers, decode_rivers, encode_rivers};
 pub use tiles::{
     DecodedTile, EncodedTile, ParentTile, TileEncoder, TileEncoding, TileInspect, TileOptions,
     TileReader, TileWriter, decode_tile, decode_tile_with_parent,
@@ -77,6 +79,8 @@ pub enum Error {
     NonFiniteHeight(String),
     #[error("invalid tile metadata: {0}")]
     BadMetadata(String),
+    #[error("invalid river data: {0}")]
+    BadRivers(String),
     /// An option or function argument supplied by the caller is invalid.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),

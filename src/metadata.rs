@@ -256,6 +256,18 @@ impl Metadata {
     pub fn bounds_blob_len(self) -> usize {
         self.all_tile_count().saturating_mul(BOUNDS_NODE_SIZE)
     }
+
+    /// Blob index of the trailing rivers record, the first one after the last
+    /// tile. Every table has that record; it is empty when `river_count == 0`.
+    pub fn rivers_blob(self) -> usize {
+        FIRST_TILE_BLOB.saturating_add(self.all_tile_count())
+    }
+
+    /// Total number of records in the table: metadata, bounds, every tile and
+    /// the trailing rivers record.
+    pub fn record_count(self) -> usize {
+        self.rivers_blob().saturating_add(1)
+    }
 }
 
 /// Serialize `metadata` into the fixed 56-byte blob-0 payload.
@@ -418,15 +430,15 @@ pub(crate) fn validate(metadata: &Metadata) -> Result<()> {
         )));
     }
 
-    // Total tiles over all levels; metadata + bounds + tiles must fit a
-    // table (u32 record count).
+    // Total tiles over all levels; metadata + bounds + tiles + the rivers
+    // record must fit a table (u32 record count).
     let total = metadata
         .levels()
         .try_fold(0u64, |n, l| {
             n.checked_add(u64::from(l.count_x) * u64::from(l.count_y))
         })
         .ok_or_else(|| Error::BadMetadata("tile count overflow".into()))?;
-    if total + FIRST_TILE_BLOB as u64 > u64::from(u32::MAX) {
+    if total + FIRST_TILE_BLOB as u64 + 1 > u64::from(u32::MAX) {
         return Err(Error::BadMetadata("too many tiles for a table".into()));
     }
     usize::try_from(total)

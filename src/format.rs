@@ -156,7 +156,7 @@ impl FileCompress {
 /// Magic for the tiled metadata blob ("MTIL" interpreted little-endian).
 pub const METADATA_MAGIC: u32 = 0x4C49_544D;
 /// Metadata blob format version.
-pub const METADATA_VERSION: u8 = 5;
+pub const METADATA_VERSION: u8 = 6;
 /// Highest LOD exponent a table may store; a table holds at most
 /// `MAX_LOD + 1` levels.
 pub const MAX_LOD: u8 = 15;
@@ -182,3 +182,12 @@ pub const MAX_TILE_SIZE: u32 = 4096;
 pub const TILE_LAYOUT_QUADTREE: u8 = 1;
 /// LOD filter id: vertex-centred tent (cascaded `[1 2 1] / 4`) from level 0.
 pub const LOD_FILTER_TENT: u8 = 1;
+/// Fixed size in bytes of the rivers record's clear header: flags u16,
+/// uncompressed body size u32 and river count u32.
+pub const RIVERS_HEADER_SIZE: usize = 10;
+/// Bytes per river centerline point: `x, y, width, depth` (four f32).
+pub const RIVER_POINT_SIZE: usize = 16;
+/// Minimum centerline points per river.
+pub const RIVER_MIN_POINTS: usize = 2;
+/// Flag bits valid on a rivers record (only Zstd body compression).
+pub const KNOWN_RIVER_FLAGS: u16 = FLAG_COMPRESSION_ZSTD;
